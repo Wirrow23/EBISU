@@ -13,12 +13,14 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 
-def load(path):
+def load(path, solid_only=False):
     segs, arcs = [], []
     for line in open(path):
         p = line.split()
         if p[0] == "S":
             x0, y0, x1, y1 = map(float, p[1:5])
+            if solid_only and len(p) > 5 and p[5] != "1":
+                continue  # 破線・一点鎖線は、すき間まで線として数えてしまうので除く
             if (x0, y0) != (x1, y1):
                 segs.append((x0, y0, x1, y1))
         elif p[0] == "E":
@@ -112,7 +114,8 @@ def main(ref_path, res_path):
     rot = math.degrees(math.atan2(Rm[1, 0], Rm[0, 0]))
     tol_list = [span / 1680, span / 840]   # A1横840mm なら 0.5mm と 1mm
     dRM, _ = cKDTree(M_pts).query(X)
-    dMR, _ = cKDTree(X).query(M_pts)
+    ss, sa = load(res_path, solid_only=True)
+    dMR, _ = cKDTree(X).query(sample(ss, sa, step))  # 余計な線は実線だけで数える
     unit = span / 840  # A1 の図寸 mm に換算
     print(f"位置合わせ: 最後の回転 {rot:.3f}°、範囲 {span:.1f}")
     for tol in tol_list:
@@ -121,7 +124,7 @@ def main(ref_path, res_path):
         print(f"許容 {tol/unit:.1f}mm: 取りこぼし {miss:5.2f}% / 余計な線 {extra:5.2f}%")
     ok = dMR[dMR < tol_list[0]]
     print(f"位置のずれ（平均）: {ok.mean()/unit:.3f} mm")
-    print(f"線分 {len(ms):,} 本 / 円・円弧 {len(ma):,}（正解: 線分 {len(rs):,} / 円・円弧 {len(ra):,}）")
+    print(f"線分 {len(ms):,} 本（うち破線類 {len(ms)-len(ss):,}）/ 円・円弧 {len(ma):,}（正解: 線分 {len(rs):,} / 円・円弧 {len(ra):,}）")
     g = gaps(ms, span / 840 * 0.8, span / 840 * 0.03)
     rspan = np.ptp(sample(rs, ra, 1e9), 0).max()
     gr = gaps(rs, rspan / 840 * 0.8, rspan / 840 * 0.03)

@@ -32,6 +32,8 @@ label.row{display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:ce
 label.row input[type=range]{grid-column:1/-1;width:100%;accent-color:var(--accent)}
 label.row output,.num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted)}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cols3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.cols3 label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 .pick{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 #paperOut.warn{color:var(--vec)}
 .pair label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
@@ -123,6 +125,20 @@ main{display:flex;flex-direction:column;gap:10px;min-width:0}
     <label class="row">短いヒゲを消す <output id="o-spur"></output><input type="range" id="spur" min="0" max="40" value="8"></label>
     <label class="row">水平・垂直に補正 <output id="o-ortho"></output><input type="range" id="ortho" min="0" max="8" step="0.5" value="2"></label>
     <label class="check"><input type="checkbox" id="joint" checked> 線の交点と角を整える</label>
+    <label class="check"><input type="checkbox" id="dashes" checked> 破線・一点鎖線・二点鎖線をまとめる</label>
+    <label class="pick" for="wcls">線の太さの区別
+      <select id="wcls">
+        <option value="1">区別しない</option>
+        <option value="2" selected>2種類（細線・太線）</option>
+        <option value="3">3種類（細線・中線・太線）</option>
+      </select></label>
+    <div class="cols3" id="wColors">
+      <label for="colThin">細線<select id="colThin"></select></label>
+      <label for="colMid">中線<select id="colMid"></select></label>
+      <label for="colThick">太線<select id="colThick"></select></label>
+    </div>
+    <label class="check"><input type="checkbox" id="wLayer"> 太さごとにレイヤを分ける（0-1 細線・0-2 中線・0-3 太線）</label>
+    <p class="hint num" id="wNote"></p>
     <label class="check"><input type="checkbox" id="curves" checked> 円・円弧を認識する</label>
     <label class="row">円とみなす精度 <output id="o-ctol"></output><input type="range" id="ctol" min="0.5" max="4" step="0.1" value="1.5"></label>
   </fieldset>
@@ -2668,7 +2684,8 @@ function groupDashedCircles(items,P,dpi){
     }
     if(!best)continue;
     for(const j of best.members){cand[j].used=true;drop.add(cand[j].idx);}
-    out.push({t:"c",cx:best.f.cx,cy:best.f.cy,r:best.f.r,dash:best.dash});
+    const ws=best.members.map(j=>items[cand[j].idx].w||0).sort((p,q)=>p-q);
+    out.push({t:"c",cx:best.f.cx,cy:best.f.cy,r:best.f.r,dash:best.dash,w:ws[ws.length>>1]});
   }
   if(!out.length)return items;
   return items.filter((_,k)=>!drop.has(k)).concat(out);
@@ -2827,6 +2844,147 @@ function cleanJunctions(items,r,ext){
   return{nJoin,nExt};
 }
 
+/* ---------- ③ 線の太さ ---------- */
+// 線の画素から地（白）までの距離（chamfer 3-4。3で1画素）。細線化の前に求める
+function inkDistance(b){
+  const{a,PW}=b,N=a.length,d=new Uint8Array(N);
+  for(let i=PW+1;i<N-PW-1;i++){if(!a[i])continue;const v=Math.min(d[i-1]+3,d[i-PW]+3,d[i-PW-1]+4,d[i-PW+1]+4);d[i]=v>255?255:v;}
+  for(let i=N-PW-2;i>PW;i--){if(!a[i])continue;const v=Math.min(d[i],d[i+1]+3,d[i+PW]+3,d[i+PW+1]+4,d[i+PW-1]+4);d[i]=v>255?255:v;}
+  return d;
+}
+// 線の太さ（画素）。線の中ほどの点で測った中心からの距離の中央値から求める（端や交点は細く・太く出るため除く）
+function chainWidth(ids,d){
+  const n=ids.length,s=Math.floor(n*0.15),e=Math.max(s+1,Math.ceil(n*0.85)),step=Math.max(1,Math.floor((e-s)/200)),v=[];
+  for(let i=s;i<e;i+=step)v.push(d[ids[i]]);
+  if(!v.length)return 1;
+  v.sort((p,q)=>p-q);
+  return Math.max(1,2*v[v.length>>1]/3-1);
+}
+const itemLen=it=>it.t==="p"?plen(it.q):it.t==="c"?2*Math.PI*it.r:Math.abs(it.sw)*it.r;
+// 太さで細線・中線・太線に分ける（長さで重みをつけた大津の方法）。cls: 0=細線 1=中線 2=太線
+let widthCut=null;
+function classifyWidths(items,dpi,n){
+  widthCut=null;
+  for(const it of items)it.cls=n===1?1:0;
+  if(n===1)return;
+  const B=0.25,NB=200,h=new Float64Array(NB),minLen=dpi*0.08;
+  for(const it of items){if(!it.w)continue;const L=itemLen(it);if(L<minLen)continue;h[Math.min(NB-1,Math.round(it.w/B))]+=L;}
+  let tot=0,sum=0;for(let i=0;i<NB;i++){tot+=h[i];sum+=i*h[i];}
+  if(!tot)return;
+  const stats=(a,b)=>{let w=0,m=0;for(let i=a;i<b;i++){w+=h[i];m+=i*h[i];}return[w,w?m/w:0];};
+  let best=null;
+  if(n===2){
+    for(let t=1;t<NB;t++){const[w0,m0]=stats(0,t),[w1,m1]=stats(t,NB);if(!w0||!w1)continue;const v=w0*w1*(m0-m1)**2;if(!best||v>best.v)best={v,cuts:[t],m:[m0,m1],w:[w0,w1]};}
+    if(!best||best.m[1]<best.m[0]*1.35||best.w[1]<tot*0.02)return; // 太さの差がはっきりしないときは全部細線
+    widthCut=[best.cuts[0]*B];
+  }else{
+    // 3種類：区切りを2つ探す（累積和で高速に）
+    const cw=new Float64Array(NB+1),cm=new Float64Array(NB+1);for(let i=0;i<NB;i++){cw[i+1]=cw[i]+h[i];cm[i+1]=cm[i]+i*h[i];}
+    const S=(a,b)=>{const w=cw[b]-cw[a];return[w,w?(cm[b]-cm[a])/w:0];};
+    const mu=sum/tot;
+    for(let t1=1;t1<NB-1;t1++)for(let t2=t1+1;t2<NB;t2++){const a=S(0,t1),b=S(t1,t2),c=S(t2,NB);if(!a[0]||!b[0]||!c[0])continue;
+      const v=a[0]*(a[1]-mu)**2+b[0]*(b[1]-mu)**2+c[0]*(c[1]-mu)**2;if(!best||v>best.v)best={v,cuts:[t1,t2],m:[a[1],b[1],c[1]],w:[a[0],b[0],c[0]]};}
+    if(!best)return;
+    const ok=best.m[1]>=best.m[0]*1.25&&best.m[2]>=best.m[1]*1.2&&Math.min(...best.w)>=tot*0.02;
+    if(!ok){classifyWidths(items,dpi,2);return;}
+    widthCut=best.cuts.map(c=>c*B);
+  }
+  for(const it of items){const w=it.w||0;
+    if(widthCut.length===1)it.cls=w>=widthCut[0]?2:0;
+    else it.cls=w>=widthCut[1]?2:w>=widthCut[0]?1:0;}
+}
+
+/* ---------- ④ 破線・一点鎖線・二点鎖線 ---------- */
+// 処理画像の (x,y) が黒か（元の画像で見る。細い点も消えていない）
+function inkAt(x,y){
+  x=Math.round(x);y=Math.round(y);if(x<0||y<0||x>=src.w||y>=src.h)return false;
+  const r=src.raw;
+  if(r.kind==="bits"&&src.f===1)return((r.bits[y*r.bpr+(x>>3)]>>(7-(x&7)))&1)===r.blackBit;
+  return procGray()[y*src.w+x]<128;
+}
+// 一直線に並ぶ短い線（破線の一片）をつないで1本の線にする。lt: 2=破線 5=一点鎖線 7=二点鎖線
+function groupDashedLines(items,P,dpi){
+  const minL=Math.max(3,dpi*0.012),maxL=dpi*1.0,maxGapAll=dpi*0.16,perp=Math.max(2,dpi/150);
+  const C=[];
+  items.forEach((it,idx)=>{
+    if(it.t!=="p"||it.q.length>8||it.lt)return;
+    // ほぼまっすぐな短い線（端が少し曲がった片も含む）
+    const q=it.q,ax=q[0],ay=q[1],bx=q[q.length-2],by=q[q.length-1],L=Math.hypot(bx-ax,by-ay);if(L<minL||L>maxL)return;
+    for(let k=2;k<q.length-2;k+=2)if(Math.abs((q[k]-ax)*(by-ay)-(q[k+1]-ay)*(bx-ax))/L>perp)return;
+    C.push({idx,ax,ay,bx,by,L,ux:(bx-ax)/L,uy:(by-ay)/L,link:[-1,-1],dots:[0,0],gap:[0,0]});
+  });
+  if(C.length<3)return items;
+  // 端を格子に入れる
+  const cell=maxGapAll,grid=new Map(),put=(x,y,v)=>{const k=Math.floor(x/cell)+","+Math.floor(y/cell);let l=grid.get(k);if(!l)grid.set(k,l=[]);l.push(v);};
+  C.forEach((c,i)=>{put(c.ax,c.ay,i*2);put(c.bx,c.by,i*2+1);});
+  const endPt=(c,e)=>e?[c.bx,c.by]:[c.ax,c.ay];
+  const outDir=(c,e)=>e?[c.ux,c.uy]:[-c.ux,-c.uy];
+  // 端ごとに、その向きの先にある一番近い片を探す
+  const cand=new Array(C.length*2).fill(null);
+  C.forEach((c,i)=>{for(const e of [0,1]){
+    const[px,py]=endPt(c,e),[dx,dy]=outDir(c,e);
+    const maxGap=Math.min(maxGapAll,2*c.L+dpi*0.03);
+    const gx=Math.floor(px/cell),gy=Math.floor(py/cell);let best=null;
+    for(let ix=-1;ix<=1;ix++)for(let iy=-1;iy<=1;iy++){const l=grid.get((gx+ix)+","+(gy+iy));if(!l)continue;
+      for(const v of l){const j=v>>1,f=v&1;if(j===i)continue;const o=C[j];
+        const[qx,qy]=endPt(o,f),[ox,oy]=outDir(o,f);
+        if(dx*ox+dy*oy>-0.9975)continue;                       // 向きがそろっている（4°以内）
+        const along=(qx-px)*dx+(qy-py)*dy,side=Math.abs((qx-px)*dy-(qy-py)*dx);
+        if(along<1.5||along>Math.min(maxGap,2*o.L+dpi*0.03)||side>perp)continue;
+        // 相手の片も同じ直線の上にある（遠い端までのずれも小さい）
+        const[rx,ry]=endPt(o,1-f),side2=Math.abs((rx-px)*dy-(ry-py)*dx);if(side2>perp*1.5)continue;
+        if(!best||along<best.along)best={v,along};}}
+    cand[i*2+e]=best;}});
+  // すき間の中を調べる：ほとんど白で、点（一点鎖線・二点鎖線の点）がいくつあるか
+  // 点は小さなかたまり。すき間を横切る線（交差する線）や長い黒は点と数えず、つながないことにする
+  const gapInfo=(c,e,b,wv)=>{
+    const[px,py]=endPt(c,e),[dx,dy]=outDir(c,e),n=Math.floor(b.along),m=Math.max(2,Math.ceil(wv*0.7));
+    if(n-2*m<1)return{fill:0,runs:0};
+    let ink=0,runs=0,st=-1;
+    const perpExt=t=>{const cx=px+dx*t,cy=py+dy*t,lim=Math.ceil(wv*3+4);let a=0,b=0;
+      while(a<lim&&inkAt(cx-dy*(a+1),cy+dx*(a+1)))a++;while(b<lim&&inkAt(cx+dy*(b+1),cy-dx*(b+1)))b++;return a+b+1;};
+    for(let s=m;s<=n-m+1;s++){const on=s<=n-m&&inkAt(px+dx*s,py+dy*s);if(on)ink++;
+      if(on&&st<0)st=s;
+      if(!on&&st>=0){const len=s-st,mid=(st+s-1)/2;
+        const pe=perpExt(mid);
+        if(len>Math.max(3*wv,6)||pe>2.5*wv+3)return{fill:1,runs:0}; // 点ではない（交差する線など）
+        // 点として数えるのは、線と同じくらいの太さがあり、すき間の中ほどにあるものだけ（地のザラつきは数えない）
+        if(len>=Math.max(2,0.4*wv)&&pe>=Math.max(2,0.5*wv)&&mid>n*0.2&&mid<n*0.8)runs++;
+        st=-1;}}
+    return{fill:ink/(n-2*m+1),runs};};
+  // おたがいに一番近い片どうしだけをつなぐ
+  C.forEach((c,i)=>{for(const e of [0,1]){const b=cand[i*2+e];if(!b)continue;const j=b.v>>1,f=b.v&1;
+    const back=cand[j*2+f];if(!back||back.v!==i*2+e||j<i)continue;
+    const g=gapInfo(c,e,b,Math.max(2,items[c.idx].w||0));if(g.fill>0.6)continue; // すき間がほとんど黒なら、破線のすき間ではない
+    c.link[e]=j*2+f;C[j].link[f]=i*2+e;c.dots[e]=C[j].dots[f]=Math.min(g.runs,3);c.gap[e]=C[j].gap[f]=b.along;}});
+  // つながりをたどって、一本ずつまとめる
+  const used=new Uint8Array(C.length),drop=new Set(),add=[];
+  C.forEach((c,i)=>{
+    if(used[i])return;
+    // 片方の端（つながりのない側）までさかのぼる
+    let cur=i,e=0,guard=0;
+    while(C[cur].link[e]>=0&&guard++<C.length){const v=C[cur].link[e],j=v>>1,f=v&1;if(j===i)break;cur=j;e=1-f;}
+    const seq=[],gaps=[],dots=[];let ent=e;guard=0;
+    while(cur>=0&&!used[cur]&&guard++<C.length){used[cur]=1;seq.push(cur);const ex=1-ent,v=C[cur].link[ex];
+      if(v<0)break;gaps.push(C[cur].gap[ex]);dots.push(C[cur].dots[ex]);cur=v>>1;ent=v&1;}
+    if(seq.length<3)return;
+    const gs=[...gaps].sort((p,q)=>p-q);if(gs[gs.length-1]>gs[0]*3.5)return; // すき間がそろっていない
+    let total=0;for(const k of seq)total+=C[k].L;for(const g of gaps)total+=g;if(total<dpi*0.3)return;
+    // 全部の端を通る直線を当てはめ、両端を下ろす
+    const P2=[];for(const k of seq)P2.push(C[k].ax,C[k].ay,C[k].bx,C[k].by);
+    const Lf=fitLine(Float32Array.from(P2),0,P2.length/2-1,P.ortho*Math.PI/180);
+    let tmin=Infinity,tmax=-Infinity;for(let k=0;k<P2.length;k+=2){const t=(P2[k]-Lf.x)*Lf.ux+(P2[k+1]-Lf.y)*Lf.uy;tmin=Math.min(tmin,t);tmax=Math.max(tmax,t);}
+    const ds=[...dots].sort((p,q)=>p-q),md=ds[ds.length>>1];
+    const lt=md>=2?7:md===1?5:2;
+    const ws=seq.map(k=>items[C[k].idx].w||0).sort((p,q)=>p-q);
+    for(const k of seq)drop.add(C[k].idx);
+    add.push({t:"p",q:[Lf.x+tmin*Lf.ux,Lf.y+tmin*Lf.uy,Lf.x+tmax*Lf.ux,Lf.y+tmax*Lf.uy],lt,w:ws[ws.length>>1]});
+  });
+  if(!add.length)return items;
+  return items.filter((_,k)=>!drop.has(k)).concat(add);
+}
+const LT_NAME={2:"破線",5:"一点鎖線",7:"二点鎖線"};
+
 /* ---------- 円・円弧の当てはめ（Kasa法） ---------- */
 function fitCircle(p){
   const n=p.length/2;let mx=0,my=0;for(let i=0;i<n;i++){mx+=p[i*2];my+=p[i*2+1];}mx/=n;my/=n;
@@ -2865,7 +3023,7 @@ function tryCurve(p,closed,P){
 /* ---------- 実行 ---------- */
 function params(){return{mode:document.querySelector('input[name=mode]:checked').value,
   C:+$("c").value,dark:+$("dark").value,block:+$("block").value,speck:+$("speck").value,hole:+$("hole").value,invert:$("invert").checked,
-  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,joint:$("joint").checked,ocrConf:+$("ocrConf").value};}
+  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,joint:$("joint").checked,dashes:$("dashes").checked,wcls:+$("wcls").value,ocrConf:+$("ocrConf").value};}
 let timer=0;
 function schedule(){clearTimeout(timer);timer=setTimeout(run,180);}
 function run(){
@@ -2877,11 +3035,14 @@ function run(){
     removeSpecks(b,P.speck);
     removeSpecks(b,P.hole,0); // 線の中の小さな白抜け（ループの原因）を埋める
     if(P.mode==="outline")b=boundary(b);
+    let dist=P.mode==="center"?inkDistance(b):null; // 線の太さを測るため、細線化の前に求めておく
     const tr=trace(thin(b));b=null;
     const chains=pruneSpurs(tr.chains,P.spur);
+    for(const c of chains)c.w=dist?chainWidth(c.ids,dist):0;
+    dist=null;
     const items=[];
     // 直線を当てはめ直して折れ線にする（水平・垂直の補正もここで行う）
-    const addPoly=pts=>{const q=P.mode==="center"?fitPoly(pts,P.eps,P.ortho):rdp(pts,P.eps);items.push({t:"p",q});};
+    const addPoly=(pts,w)=>{const q=P.mode==="center"?fitPoly(pts,P.eps,P.ortho):rdp(pts,P.eps);items.push({t:"p",q,w});};
     const dpi=(+$("dpi").value||300)*src.shrink;
     const {strokes,junk}=buildStrokes(chains,tr.PW,Math.max(2,Math.round(dpi/130)));
     const done=new Uint8Array(chains.length);
@@ -2889,30 +3050,33 @@ function run(){
       if(st.parts.length<2)continue;
       // つないだ線は取り違えやすいので、判定を厳しめにする
       const c=tryCurve(strokePts(st,chains,tr.PW),st.closed,{...P,ctol:P.ctol*0.6});
-      if(c){items.push(c);for(const p of st.parts)done[p.ci]=1;}
+      if(c){let w=0;for(const p of st.parts)w+=chains[p.ci].w;c.w=w/st.parts.length;items.push(c);for(const p of st.parts)done[p.ci]=1;}
     }
     chains.forEach((c,ci)=>{
       if(done[ci]||junk[ci])return;
       const pts=chainPts(c.ids,tr.PW),n=c.ids.length;
       const closed=c.loop||(n>8&&Math.hypot(pts[0]-pts[n*2-2],pts[1]-pts[n*2-1])<=1.5);
-      if(!P.curves){addPoly(pts);return;}
+      if(!P.curves){addPoly(pts,c.w);return;}
       const whole=tryCurve(pts,closed,P);
-      if(whole){items.push(whole);return;}
+      if(whole){whole.w=c.w;items.push(whole);return;}
       for(const piece of splitAtCorners(pts,P.eps,45)){
         const a=tryCurve(piece,false,P);
-        if(a)items.push(a);else addPoly(piece);
+        if(a){a.w=c.w;items.push(a);}else addPoly(piece,c.w);
       }
     });
+    let fin=P.curves?groupDashedCircles(items,P,dpi):items;
+    // 一直線に並ぶ短い線を、破線・一点鎖線・二点鎖線にまとめる
+    if(P.mode==="center"&&P.dashes)fin=groupDashedLines(fin,P,dpi);
     // 線の交点と角を整える（近い端をまとめる・届かない線を延ばす）
-    if(P.mode==="center"&&P.joint)cleanJunctions(items,Math.max(2,dpi/80),Math.max(4,dpi/40));
-    const fin=P.curves?groupDashedCircles(items,P,dpi):items;
-    let segs=0,nc=0,na=0;
-    for(const it of fin){if(it.t==="p")segs+=it.q.length/2-1;else if(it.t==="c")nc++;else na++;}
-    result={items:fin,segs,nc,na};applyTextMask();
+    if(P.mode==="center"&&P.joint)cleanJunctions(fin,Math.max(2,dpi/80),Math.max(4,dpi/40));
+    classifyWidths(fin,dpi,P.wcls);
+    let segs=0,nc=0,na=0,nd=0;
+    for(const it of fin){if(it.t==="p"){segs+=it.q.length/2-1;if(it.lt)nd++;}else if(it.t==="c")nc++;else na++;}
+    result={items:fin,segs,nc,na,nd,dpi};applyTextMask();
     draw();
     const ms=performance.now()-t0;
-    $("stats").innerHTML=`<span>処理画像 <b>${W}×${H}</b> px</span><span>線分 <b>${segs.toLocaleString()}</b></span><span>円 <b>${nc}</b></span><span>円弧 <b>${na}</b></span><span>処理 <b>${ms<10000?Math.round(ms)+"</b> ms":(ms/1000).toFixed(1)+"</b> 秒"}</span>`;
-    updateSize();status(resNote());
+    $("stats").innerHTML=`<span>処理画像 <b>${W}×${H}</b> px</span><span>線分 <b>${segs.toLocaleString()}</b></span><span>円 <b>${nc}</b></span><span>円弧 <b>${na}</b></span><span>破線類 <b>${nd}</b></span><span>処理 <b>${ms<10000?Math.round(ms)+"</b> ms":(ms/1000).toFixed(1)+"</b> 秒"}</span>`;
+    showWidthNote();updateSize();status(resNote());
     }catch(e){console.error(e);result=null;
       status("変換できませんでした（"+(e&&e.message||e)+"）。メモリ不足の場合は「処理の細かさ」を 1/2 にしてください。",true);}
   },30);
@@ -2930,19 +3094,20 @@ function draw(){
   const vs=src.vs;x.setTransform(vs,0,0,vs,0,0); // 処理画像の座標で描く
   const items=shownItems();
   const lw=Math.max(1.1,w/1100)/vs;
-  if($("showVec").checked){x.lineWidth=lw;x.lineJoin="round";x.lineCap="round";
-    x.strokeStyle=css("--vec");x.beginPath();
-    for(const it of items){if(it.t!=="p")continue;const q=it.q;x.moveTo(q[0],q[1]);for(let i=2;i<q.length;i+=2)x.lineTo(q[i],q[i+1]);}
-    x.stroke();
-    x.strokeStyle=css("--curve");x.beginPath();
-    for(const it of items){
-      if(it.t==="c"&&!it.dash){x.moveTo(it.cx+it.r,it.cy);x.arc(it.cx,it.cy,it.r,0,Math.PI*2);}
-      else if(it.t==="a"){x.moveTo(it.cx+it.r*Math.cos(it.a0),it.cy+it.r*Math.sin(it.a0));x.arc(it.cx,it.cy,it.r,it.a0,it.a0+it.sw,it.sw<0);}}
-    x.stroke();
-    // 破線の円
-    x.setLineDash([lw*6,lw*4]);x.beginPath();
-    for(const it of items)if(it.t==="c"&&it.dash){x.moveTo(it.cx+it.r,it.cy);x.arc(it.cx,it.cy,it.r,0,Math.PI*2);}
-    x.stroke();x.setLineDash([]);}
+  if($("showVec").checked){x.lineJoin="round";x.lineCap="round";
+    // 太さ（細・中・太）と線種（実線・破線・一点鎖線・二点鎖線）ごとにまとめて描く
+    const dashOf=lt=>lt===2?[6,4]:lt===5?[12,3,1.5,3]:lt===7?[12,3,1.5,3,1.5,3]:[];
+    const groups=new Map();
+    for(const it of items){const lt=it.t==="c"&&it.dash?2:(it.lt||1),k=(it.t==="p"?"p":"c")+"|"+(it.cls||0)+"|"+lt;
+      let g=groups.get(k);if(!g)groups.set(k,g=[]);g.push(it);}
+    for(const [k,list] of groups){const[kind,cls,lt]=k.split("|"),wf=cls==="2"?2.4:cls==="1"?1.6:1;
+      x.lineWidth=lw*wf;x.strokeStyle=css(kind==="p"?"--vec":"--curve");x.setLineDash(dashOf(+lt).map(v=>v*lw*wf));x.beginPath();
+      for(const it of list){
+        if(it.t==="p"){const q=it.q;x.moveTo(q[0],q[1]);for(let i=2;i<q.length;i+=2)x.lineTo(q[i],q[i+1]);}
+        else if(it.t==="c"){x.moveTo(it.cx+it.r,it.cy);x.arc(it.cx,it.cy,it.r,0,Math.PI*2);}
+        else{x.moveTo(it.cx+it.r*Math.cos(it.a0),it.cy+it.r*Math.sin(it.a0));x.arc(it.cx,it.cy,it.r,it.a0,it.a0+it.sw,it.sw<0);}}
+      x.stroke();}
+    x.setLineDash([]);}
   if($("showNodes").checked){x.fillStyle=css("--accent");const r=lw*1.6;
     for(const it of items){
       if(it.t==="p"){const q=it.q;for(let i=0;i<q.length;i+=2)x.fillRect(q[i]-r,q[i+1]-r,r*2,r*2);}
@@ -2959,6 +3124,19 @@ function draw(){
   drawPick(x,vs,lw);
   x.setTransform(1,0,0,1,0,0);
 }
+// 太さの区切りを図面上の寸法で示す
+function showWidthNote(){
+  const el=$("wNote");if(!el)return;
+  if(!result||+$("wcls").value===1){el.textContent="";return;}
+  if(!widthCut){el.textContent="線の太さにはっきりした差がないため、すべて細線にしました。";return;}
+  const mm=px=>(px*25.4/((+$("dpi").value||300)*src.shrink)).toFixed(2);
+  const cnt=[0,0,0];for(const it of result.items)cnt[it.cls||0]++;
+  el.textContent=widthCut.length===1?`細線 ${mm(widthCut[0])}mm 未満（${cnt[0].toLocaleString()}）／太線 それ以上（${cnt[2].toLocaleString()}）`
+    :`細線 ${mm(widthCut[0])}mm 未満（${cnt[0].toLocaleString()}）／中線 ${mm(widthCut[1])}mm 未満（${cnt[1].toLocaleString()}）／太線 それ以上（${cnt[2].toLocaleString()}）`;
+}
+// 書き出すときの線色・レイヤ
+const jwColor=cls=>+$("wcls").value===1?2:+$(cls===2?"colThick":cls===1?"colMid":"colThin").value;
+const jwLayer=cls=>+$("wcls").value!==1&&$("wLayer").checked?(cls===2?3:cls===1?2:1):0;
 // 処理画像1画素 → 実寸mm
 const pxmm=()=>25.4/((+$("dpi").value||300)*src.shrink)*(+$("scale").value||1);
 function updateSize(){
@@ -3383,11 +3561,11 @@ function toMM(){
   const k=pxmm(),H=src.h,kx=k*calib.fx,ky=k*calib.fy,kr=k*(calib.fx+calib.fy)/2; // 寸法で合わせた伸縮を反映
   const out=[];
   for(const it of shownItems()){
-    if(it.t==="p"){const q=it.q,o=new Array(q.length);for(let i=0;i<q.length;i+=2){o[i]=q[i]*kx;o[i+1]=(H-q[i+1])*ky;}out.push({t:"p",q:o});}
+    if(it.t==="p"){const q=it.q,o=new Array(q.length);for(let i=0;i<q.length;i+=2){o[i]=q[i]*kx;o[i+1]=(H-q[i+1])*ky;}out.push({t:"p",q:o,cls:it.cls||0,lt:it.lt||1});}
     else{const cx=it.cx*kx,cy=(H-it.cy)*ky,r=it.r*kr;
-      if(it.t==="c")out.push({t:"c",cx,cy,r,dash:!!it.dash});
+      if(it.t==="c")out.push({t:"c",cx,cy,r,dash:!!it.dash,cls:it.cls||0,lt:it.dash?2:1});
       else{const s=-it.sw,ps=-it.a0;let start=s>=0?ps:ps+s;const TAU=2*Math.PI;start=((start%TAU)+TAU)%TAU;
-        out.push({t:"a",cx,cy,r,start,sweep:Math.abs(s)});}}
+        out.push({t:"a",cx,cy,r,start,sweep:Math.abs(s),cls:it.cls||0,lt:1});}}
   }
   return out;
 }
@@ -3408,11 +3586,14 @@ const deg=r=>r*180/Math.PI;
 function buildDXF(){
   const items=toMM(),e=extent(items),f=v=>v.toFixed(4),L=[];
   const k_dash=Math.max(1,(+$("scale").value||1)*1.5); // 破線の1単位（用紙上 1.5mm 相当）
-  for(const it of items){
+  // 太さを区別するときは、画層を 細線・中線・太線 に分ける。線種は破線 DASHED・一点鎖線 DASHDOT・二点鎖線 DIVIDE
+  const nW=+$("wcls").value,LAY=["細線","中線","太線"],layOf=it=>nW===1?"0":LAY[it.cls||0];
+  const LTN={1:"CONTINUOUS",2:"DASHED",5:"DASHDOT",7:"DIVIDE"},ltOf=it=>LTN[it.lt||1]||"CONTINUOUS";
+  for(const it of items){const la=layOf(it),ln=ltOf(it);
     if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){const ax=q[i],ay=q[i+1],bx=q[i+2],by=q[i+3];if(ax===bx&&ay===by)continue;
-      L.push("0","LINE","8","0","62","7","10",f(ax),"20",f(ay),"30","0.0","11",f(bx),"21",f(by),"31","0.0");}}
-    else if(it.t==="c")L.push("0","CIRCLE","8","0","6",it.dash?"DASHED":"CONTINUOUS","62","7","10",f(it.cx),"20",f(it.cy),"30","0.0","40",f(it.r));
-    else L.push("0","ARC","8","0","62","7","10",f(it.cx),"20",f(it.cy),"30","0.0","40",f(it.r),"50",f(deg(it.start)),"51",f(deg((it.start+it.sweep)%(2*Math.PI))));
+      L.push("0","LINE","8",la,"6",ln,"10",f(ax),"20",f(ay),"30","0.0","11",f(bx),"21",f(by),"31","0.0");}}
+    else if(it.t==="c")L.push("0","CIRCLE","8",la,"6",ln,"10",f(it.cx),"20",f(it.cy),"30","0.0","40",f(it.r));
+    else L.push("0","ARC","8",la,"6",ln,"10",f(it.cx),"20",f(it.cy),"30","0.0","40",f(it.r),"50",f(deg(it.start)),"51",f(deg((it.start+it.sweep)%(2*Math.PI))));
   }
   { // 読み取った文字（実寸 mm）
     const k=pxmm(),H=src.h,S=+$("scale").value||1,fa=(calib.fx+calib.fy)/2;
@@ -3422,22 +3603,30 @@ function buildDXF(){
   const head=["0","SECTION","2","HEADER","9","$ACADVER","1","AC1009","9","$DWGCODEPAGE","3","ANSI_932","9","$INSUNITS","70","4",
     "9","$EXTMIN","10",f(e.x0),"20",f(e.y0),"30","0.0","9","$EXTMAX","10",f(e.x1),"20",f(e.y1),"30","0.0","0","ENDSEC",
     "0","SECTION","2","TABLES",
-    "0","TABLE","2","LTYPE","70","2",
+    "0","TABLE","2","LTYPE","70","4",
     "0","LTYPE","2","CONTINUOUS","70","0","3","Solid line","72","65","73","0","40","0.0",
     "0","LTYPE","2","DASHED","70","0","3","Dashed","72","65","73","2","40",f(k_dash*1.5),"49",f(k_dash),"49",f(-k_dash*0.5),
+    "0","LTYPE","2","DASHDOT","70","0","3","Dash dot","72","65","73","4","40",f(k_dash*4),"49",f(k_dash*3),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),
+    "0","LTYPE","2","DIVIDE","70","0","3","Dash dot dot","72","65","73","6","40",f(k_dash*4.6),"49",f(k_dash*3),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),
     "0","ENDTAB",
-    "0","TABLE","2","LAYER","70","1","0","LAYER","2","0","70","0","62","7","6","CONTINUOUS","0","ENDTAB","0","ENDSEC",
+    "0","TABLE","2","LAYER","70",String(nW===1?1:4),
+    "0","LAYER","2","0","70","0","62","7","6","CONTINUOUS",
+    ...(nW===1?[]:LAY.flatMap((nm,i)=>["0","LAYER","2",nm,"70","0","62",String([8,7,1][i]),"6","CONTINUOUS"])),
+    "0","ENDTAB","0","ENDSEC",
     "0","SECTION","2","ENTITIES"];
   return head.concat(L,["0","ENDSEC","0","EOF"]).join("\r\n")+"\r\n";
 }
 function buildSVG(){
   const k=pxmm(),{w,h}=src,n=v=>v.toFixed(1);
   let s=`<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" data-mm-per-px="${k.toFixed(4)}">\n<g fill="none" stroke="#000" stroke-width="${Math.max(1,w/1200).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round">\n`;
+  const sw0=Math.max(1,w/1200),att=it=>{const wf=it.cls===2?2.4:it.cls===1?1.6:1,lt=it.t==="c"&&it.dash?2:(it.lt||1),u=sw0*wf;
+    const da=lt===2?[6,4]:lt===5?[12,3,1.5,3]:lt===7?[12,3,1.5,3,1.5,3]:null;
+    return (wf!==1?` stroke-width="${n(u)}"`:"")+(da?` stroke-dasharray="${da.map(v=>n(v*u)).join(" ")}"`:"");};
   for(const it of shownItems()){
-    if(it.t==="p"){let pts="";const q=it.q;for(let i=0;i<q.length;i+=2)pts+=(i?" ":"")+n(q[i])+","+n(q[i+1]);s+=`<polyline points="${pts}"/>\n`;}
-    else if(it.t==="c")s+=`<circle cx="${n(it.cx)}" cy="${n(it.cy)}" r="${n(it.r)}"${it.dash?` stroke-dasharray="${n(it.r/3)} ${n(it.r/6)}"`:""}/>\n`;
+    if(it.t==="p"){let pts="";const q=it.q;for(let i=0;i<q.length;i+=2)pts+=(i?" ":"")+n(q[i])+","+n(q[i+1]);s+=`<polyline points="${pts}"${att(it)}/>\n`;}
+    else if(it.t==="c")s+=`<circle cx="${n(it.cx)}" cy="${n(it.cy)}" r="${n(it.r)}"${att(it)}/>\n`;
     else{const a1=it.a0+it.sw;
-      s+=`<path d="M${n(it.cx+it.r*Math.cos(it.a0))},${n(it.cy+it.r*Math.sin(it.a0))} A${n(it.r)},${n(it.r)} 0 ${Math.abs(it.sw)>Math.PI?1:0} ${it.sw>0?1:0} ${n(it.cx+it.r*Math.cos(a1))},${n(it.cy+it.r*Math.sin(a1))}"/>\n`;}
+      s+=`<path d="M${n(it.cx+it.r*Math.cos(it.a0))},${n(it.cy+it.r*Math.sin(it.a0))} A${n(it.r)},${n(it.r)} 0 ${Math.abs(it.sw)>Math.PI?1:0} ${it.sw>0?1:0} ${n(it.cx+it.r*Math.cos(a1))},${n(it.cy+it.r*Math.sin(a1))}"${att(it)}/>\n`;}
   }
   s+="</g>\n";
   const esc=t=>t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
@@ -3494,7 +3683,8 @@ function buildJWW(){
   dw(1);                                // 線描画の最大幅
   db(0);db(0);db(1);dw(0);              // プリンタ原点・倍率・回転
   dw(0);db(3);db(0);db(0);db(0);db(0);  // 目盛
-  for(let i=0;i<256;i++)w.str("");      // レイヤ名
+  const sepL=+$("wcls").value!==1&&$("wLayer").checked,lname={1:"thin",2:"medium",3:"thick"};
+  for(let i=0;i<256;i++)w.str(sepL&&lname[i]?lname[i]:"");      // レイヤ名（太さで分けたときは 0-1 thin・0-2 medium・0-3 thick）
   for(let i=0;i<16;i++)w.str("");       // レイヤグループ名
   db(0);db(35);dw(0);db(0);             // 日影
   db(0);db(0);                          // 天空図
@@ -3508,7 +3698,7 @@ function buildJWW(){
              COLORREF(255,0,255),COLORREF(0,0,255),COLORREF(0,128,128),COLORREF(255,0,0),COLORREF(192,192,192)];
   for(let n=0;n<10;n++){dw(scr[n]);dw(1);}
   for(let n=0;n<10;n++){dw(n===0?COLORREF(255,255,255):n===9?COLORREF(160,160,160):0);dw(n===0?1:[1,1,2,3,4,5,6,7,8,1][n]);db(0.3);}
-  const lt=[0,0,0xFF00FF00,0xFFF0FFF0,0xF0F0F0F0,0xFF18FF18,0xFFFF0000,0xFF80FF80,0xFFE4FFE4,0xFFFF8080];
+  const lt=[0,0,0xFF00FF00,0xFFF0FFF0,0xF0F0F0F0,0xFF18FF18,0xFFFF0000,0xFFFF0C30,0xFFE4FFE4,0xFFFF8080]; // 5=一点鎖線 7=二点鎖線
   for(let n=2;n<=9;n++){dw(lt[n]);dw(32);dw(1);dw(1);}
   for(let n=11;n<=15;n++){dw(0xFFFFFFFF);dw(5);dw(1);dw(5);dw(1);}
   for(let n=16;n<=19;n++){dw(lt[n-10]);dw(64);dw(1);dw(1);}
@@ -3534,9 +3724,11 @@ function buildJWW(){
   // 図形データのリスト（CObList::Serialize）
   const ents=[];
   for(const it of items){
-    if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){if(q[i]===q[i+2]&&q[i+1]===q[i+3])continue;ents.push(["s",q[i]-ox,q[i+1]-oy,q[i+2]-ox,q[i+3]-oy]);}}
-    else if(it.t==="c")ents.push(["e",it.cx-ox,it.cy-oy,it.r,0,2*Math.PI,1,it.dash?2:1]);
-    else ents.push(["e",it.cx-ox,it.cy-oy,it.r,it.start,it.sweep,0,1]);
+    // 線種（実線1・破線2・一点鎖線5・二点鎖線7）、線色・レイヤは太さの区別で決める
+    const st=it.lt||1,col=jwColor(it.cls||0),lay=jwLayer(it.cls||0);
+    if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){if(q[i]===q[i+2]&&q[i+1]===q[i+3])continue;ents.push(["s",q[i]-ox,q[i+1]-oy,q[i+2]-ox,q[i+3]-oy,st,col,lay]);}}
+    else if(it.t==="c")ents.push(["e",it.cx-ox,it.cy-oy,it.r,0,2*Math.PI,1,st,col,lay]);
+    else ents.push(["e",it.cx-ox,it.cy-oy,it.r,it.start,it.sweep,0,st,col,lay]);
   }
   { // 読み取った文字（用紙上の寸法 mm）
     const pxPaper=pxmm()/S,H=src.h,fa=(calib.fx+calib.fy)/2;
@@ -3552,13 +3744,13 @@ function buildJWW(){
     else{const c=cls[name];if(c<0x7FFF)w.u16(0x8000|c);else{w.u16(0x7FFF);dw(0x80000000|c);}}
     idx++; // オブジェクト自身にも番号が振られる
   };
-  const base=(color,style=1)=>{dw(0);w.u8(style);w.u16(color);w.u16(0);w.u16(0);w.u16(0);w.u16(0);}; // 曲線属性,線種,線色,線幅,レイヤ,グループ,フラグ
+  const base=(color,style=1,layer=0)=>{dw(0);w.u8(style);w.u16(color);w.u16(0);w.u16(layer);w.u16(0);w.u16(0);}; // 曲線属性,線種,線色,線幅,レイヤ,グループ,フラグ
   for(const en of ents){
-    if(en[0]==="s"){tag("CDataSen");base(2);db(en[1]);db(en[2]);db(en[3]);db(en[4]);}
+    if(en[0]==="s"){tag("CDataSen");base(en[6],en[5],en[7]);db(en[1]);db(en[2]);db(en[3]);db(en[4]);}
     else if(en[0]==="m"){ // 文字：基点位置1（左下）・文字色2・任意サイズ（文字種0）・ＭＳ ゴシック
       tag("CDataMoji");base(2,1);db(en[1]);db(en[2]);db(en[3]);db(en[4]);dw(0);db(en[5]);db(en[6]);db(0);db(en[7]);
       w.bytes(FONT_SJIS);w.bytes(en[8]);}
-    else{tag("CDataEnko");base(2,en[7]);db(en[1]);db(en[2]);db(en[3]);db(en[4]);db(en[5]);db(0);db(1);dw(en[6]);}
+    else{tag("CDataEnko");base(en[8],en[7],en[9]);db(en[1]);db(en[2]);db(en[3]);db(en[4]);db(en[5]);db(0);db(1);dw(en[6]);}
   }
   w.u16(0); // ブロック定義のリスト（なし）
   return{bytes:w.out(),paper,count:ents.length};
@@ -3608,7 +3800,14 @@ $("b-copy").onclick=async()=>{if(!result)return;const d=buildDXF();
 function status(t,err){const s=$("status");s.textContent=t;s.classList.toggle("err",!!err);}
 const outs={ocrConf:v=>v,hole:v=>v==0?"なし":v+" px²",dark:v=>v>=250?"なし":v,ctol:v=>"×"+(+v).toFixed(1),c:v=>v,block:v=>v+" px",speck:v=>v==0?"なし":v+" px²",eps:v=>(+v).toFixed(1)+" px",spur:v=>v==0?"なし":v+" px",ortho:v=>v==0?"なし":v+"°"};
 for(const id in outs){const el=$(id),o=$("o-"+id);const up=()=>o.textContent=outs[id](el.value);up();el.addEventListener("input",()=>{up();schedule();});}
-$("invert").onchange=schedule;$("joint").onchange=schedule;$("curves").onchange=schedule;
+$("invert").onchange=schedule;$("joint").onchange=schedule;$("dashes").onchange=schedule;
+// 線色の選択肢（Jw_cad の線色1〜8）
+for(const [id,def] of [["colThin",1],["colMid",2],["colThick",3]]){const sel=$(id);
+  for(let c=1;c<=8;c++){const o=document.createElement("option");o.value=c;o.textContent="線色"+c;if(c===def)o.selected=true;sel.append(o);}}
+const showWidthUI=()=>{const n=+$("wcls").value;$("wColors").hidden=n===1;$("wLayer").parentElement.hidden=n===1;
+  $("colMid").parentElement.hidden=n===2;};
+$("wcls").onchange=()=>{showWidthUI();if(result){classifyWidths(result.items,result.dpi,+$("wcls").value);showWidthNote();draw();}};
+showWidthUI();$("curves").onchange=schedule;
 document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{
   $("modeHint").textContent=r.value==="center"?"図面向け。太さのある線を1本の線にします。":"ロゴ・イラスト向け。黒い部分の外形をなぞります。";schedule();});
 ["showImg","showVec","showNodes"].forEach(id=>$(id).onchange=draw);
