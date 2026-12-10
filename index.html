@@ -32,8 +32,16 @@ label.row{display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:ce
 label.row input[type=range]{grid-column:1/-1;width:100%;accent-color:var(--accent)}
 label.row output,.num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted)}
 .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.cols3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.cols3 label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
+.jwattr{display:flex;flex-direction:column;gap:6px;border:1px solid var(--line);border-radius:4px;padding:8px}
+.jwattr[hidden],.jwrow[hidden]{display:none}
+.jwattr .ttl{font-size:12px;color:var(--muted);display:flex;justify-content:space-between}
+.jwrow{display:grid;grid-template-columns:4.2em 1fr;gap:6px;align-items:center;font-size:12px}
+.jwbtns{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px}
+.jwbtns.lt{grid-template-columns:repeat(3,minmax(0,1fr))}
+.jwbtns button{padding:3px 2px;font-size:11px;display:flex;flex-direction:column;align-items:center;gap:2px;line-height:1.1}
+.jwbtns button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);font-weight:600}
+.jwbtns svg{width:100%;height:6px;display:block}
+.jwbtns .sw{width:100%;height:5px;border-radius:1px;border:1px solid var(--line)}
 .pick{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 #paperOut.warn{color:var(--vec)}
 .pair label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
@@ -132,10 +140,15 @@ main{display:flex;flex-direction:column;gap:10px;min-width:0}
         <option value="2" selected>2種類（細線・太線）</option>
         <option value="3">3種類（細線・中線・太線）</option>
       </select></label>
-    <div class="cols3" id="wColors">
-      <label for="colThin">細線<select id="colThin"></select></label>
-      <label for="colMid">中線<select id="colMid"></select></label>
-      <label for="colThick">太線<select id="colThick"></select></label>
+    <div class="jwattr" id="jwAttr" role="group" aria-label="線属性（Jw_cad）">
+      <div class="ttl"><span>線属性（Jw_cad と同じ番号）</span><button type="button" id="jwReset" style="padding:1px 6px;font-size:11px">初期値に戻す</button></div>
+      <div class="jwrow" id="jwRow0"><span id="jwLab0">細線</span><div class="jwbtns" data-col="0"></div></div>
+      <div class="jwrow" id="jwRow1"><span>中線</span><div class="jwbtns" data-col="1"></div></div>
+      <div class="jwrow" id="jwRow2"><span>太線</span><div class="jwbtns" data-col="2"></div></div>
+      <div class="jwrow"><span>破線</span><div class="jwbtns lt" data-lt="2"></div></div>
+      <div class="jwrow"><span>一点鎖線</span><div class="jwbtns lt" data-lt="5"></div></div>
+      <div class="jwrow"><span>二点鎖線</span><div class="jwbtns lt" data-lt="7"></div></div>
+      <label class="check"><input type="checkbox" id="jwView" checked> 画面も Jw_cad の線色・線種で表示する</label>
     </div>
     <label class="check"><input type="checkbox" id="wLayer"> 太さごとにレイヤを分ける（0-1 細線・0-2 中線・0-3 太線）</label>
     <p class="hint num" id="wNote"></p>
@@ -3096,12 +3109,14 @@ function draw(){
   const lw=Math.max(1.1,w/1100)/vs;
   if($("showVec").checked){x.lineJoin="round";x.lineCap="round";
     // 太さ（細・中・太）と線種（実線・破線・一点鎖線・二点鎖線）ごとにまとめて描く
-    const dashOf=lt=>lt===2?[6,4]:lt===5?[12,3,1.5,3]:lt===7?[12,3,1.5,3,1.5,3]:[];
+    const jv=$("jwView").checked,dark=css("--sheet").toLowerCase()!=="#ffffff";
+    const dashOf=lt=>jv?ltDash(jwLt(lt)).map(v=>v*0.6):lt===2?[6,4]:lt===5?[12,3,1.5,3]:lt===7?[12,3,1.5,3,1.5,3]:[];
+    const colOf=(kind,cls)=>{if(!jv)return css(kind==="p"?"--vec":"--curve");const c=jwColor(+cls);return dark&&c===2?"#ffffff":JW_SCR[c];};
     const groups=new Map();
     for(const it of items){const lt=it.t==="c"&&it.dash?2:(it.lt||1),k=(it.t==="p"?"p":"c")+"|"+(it.cls||0)+"|"+lt;
       let g=groups.get(k);if(!g)groups.set(k,g=[]);g.push(it);}
     for(const [k,list] of groups){const[kind,cls,lt]=k.split("|"),wf=cls==="2"?2.4:cls==="1"?1.6:1;
-      x.lineWidth=lw*wf;x.strokeStyle=css(kind==="p"?"--vec":"--curve");x.setLineDash(dashOf(+lt).map(v=>v*lw*wf));x.beginPath();
+      x.lineWidth=lw*wf;x.strokeStyle=colOf(kind,cls);x.setLineDash(dashOf(+lt).map(v=>v*lw*wf));x.beginPath();
       for(const it of list){
         if(it.t==="p"){const q=it.q;x.moveTo(q[0],q[1]);for(let i=2;i<q.length;i+=2)x.lineTo(q[i],q[i+1]);}
         else if(it.t==="c"){x.moveTo(it.cx+it.r,it.cy);x.arc(it.cx,it.cy,it.r,0,Math.PI*2);}
@@ -3135,7 +3150,24 @@ function showWidthNote(){
     :`細線 ${mm(widthCut[0])}mm 未満（${cnt[0].toLocaleString()}）／中線 ${mm(widthCut[1])}mm 未満（${cnt[1].toLocaleString()}）／太線 それ以上（${cnt[2].toLocaleString()}）`;
 }
 // 書き出すときの線色・レイヤ
-const jwColor=cls=>+$("wcls").value===1?2:+$(cls===2?"colThick":cls===1?"colMid":"colThin").value;
+// Jw_cad の線色1〜8の画面色（白背景の初期値）と線種2〜9のパターン（1ビット＝描く）
+const JW_SCR=["#ffffff","#00ffff","#000000","#00a000","#ffc800","#ff00ff","#0000ff","#008080","#ff0000"];
+const JW_LTPAT=[0,0,0xFF00FF00,0xFFF0FFF0,0xF0F0F0F0,0xFF18FF18,0xFFFF0000,0xFFFF0C30,0xFFE4FFE4,0xFFFF8080];
+const JW_LTNAME={1:"実線",2:"点線1",3:"点線2",4:"点線3",5:"一点鎖1",6:"一点鎖2",7:"二点鎖1",8:"二点鎖2"};
+const LT_CHOICE={2:[2,3,4],5:[5,6],7:[7,8]}; // 認識した線の種類 → 選べる Jw_cad の線種
+const LA_DEF={all:2,col:[1,2,3],lt:{2:2,5:5,7:7}};
+let lineAttr=JSON.parse(JSON.stringify(LA_DEF));
+try{const v=JSON.parse(localStorage.getItem("ebisu.lineAttr")||"null");
+  if(v&&Array.isArray(v.col)&&v.lt){lineAttr={all:v.all|0||2,col:v.col.map(c=>c>=1&&c<=8?c|0:1),lt:{...LA_DEF.lt}};
+    for(const k in LT_CHOICE)if(LT_CHOICE[k].includes(v.lt[k]))lineAttr.lt[k]=v.lt[k];}}catch(e){}
+const saveLineAttr=()=>{try{localStorage.setItem("ebisu.lineAttr",JSON.stringify(lineAttr));}catch(e){}};
+// 32ビットのパターン → 破線の長さの並び（描く・あける・…）
+function ltDash(code){const p=JW_LTPAT[code]>>>0;if(!p)return [];
+  const a=[];let cur=(p>>>31)&1,n=0;
+  for(let i=31;i>=0;i--){const b=(p>>>i)&1;if(b===cur)n++;else{a.push(n);cur=b;n=1;}}a.push(n);
+  if(!((p>>>31)&1))a.unshift(0);if(a.length%2)a.push(0);return a;}
+const jwLt=lt=>lt>1?(lineAttr.lt[lt]||lt):1;   // 認識した種類 → 書き出す Jw_cad 線種
+const jwColor=cls=>+$("wcls").value===1?lineAttr.all:lineAttr.col[cls===2?2:cls===1?1:0];
 const jwLayer=cls=>+$("wcls").value!==1&&$("wLayer").checked?(cls===2?3:cls===1?2:1):0;
 // 処理画像1画素 → 実寸mm
 const pxmm=()=>25.4/((+$("dpi").value||300)*src.shrink)*(+$("scale").value||1);
@@ -3725,7 +3757,7 @@ function buildJWW(){
   const ents=[];
   for(const it of items){
     // 線種（実線1・破線2・一点鎖線5・二点鎖線7）、線色・レイヤは太さの区別で決める
-    const st=it.lt||1,col=jwColor(it.cls||0),lay=jwLayer(it.cls||0);
+    const st=jwLt(it.lt||1),col=jwColor(it.cls||0),lay=jwLayer(it.cls||0);
     if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){if(q[i]===q[i+2]&&q[i+1]===q[i+3])continue;ents.push(["s",q[i]-ox,q[i+1]-oy,q[i+2]-ox,q[i+3]-oy,st,col,lay]);}}
     else if(it.t==="c")ents.push(["e",it.cx-ox,it.cy-oy,it.r,0,2*Math.PI,1,st,col,lay]);
     else ents.push(["e",it.cx-ox,it.cy-oy,it.r,it.start,it.sweep,0,st,col,lay]);
@@ -3801,11 +3833,27 @@ function status(t,err){const s=$("status");s.textContent=t;s.classList.toggle("e
 const outs={ocrConf:v=>v,hole:v=>v==0?"なし":v+" px²",dark:v=>v>=250?"なし":v,ctol:v=>"×"+(+v).toFixed(1),c:v=>v,block:v=>v+" px",speck:v=>v==0?"なし":v+" px²",eps:v=>(+v).toFixed(1)+" px",spur:v=>v==0?"なし":v+" px",ortho:v=>v==0?"なし":v+"°"};
 for(const id in outs){const el=$(id),o=$("o-"+id);const up=()=>o.textContent=outs[id](el.value);up();el.addEventListener("input",()=>{up();schedule();});}
 $("invert").onchange=schedule;$("joint").onchange=schedule;$("dashes").onchange=schedule;
-// 線色の選択肢（Jw_cad の線色1〜8）
-for(const [id,def] of [["colThin",1],["colMid",2],["colThick",3]]){const sel=$(id);
-  for(let c=1;c<=8;c++){const o=document.createElement("option");o.value=c;o.textContent="線色"+c;if(c===def)o.selected=true;sel.append(o);}}
-const showWidthUI=()=>{const n=+$("wcls").value;$("wColors").hidden=n===1;$("wLayer").parentElement.hidden=n===1;
-  $("colMid").parentElement.hidden=n===2;};
+// 線属性（Jw_cad の線色1〜8・線種）のボタン
+function buildJwAttr(){
+  const dk=css("--sheet").toLowerCase()!=="#ffffff";
+  document.querySelectorAll("#jwAttr .jwbtns[data-col]").forEach(box=>{const r=+box.dataset.col;box.innerHTML="";
+    for(let c=1;c<=8;c++){const b=document.createElement("button");b.type="button";
+      const cur=+$("wcls").value===1?lineAttr.all:lineAttr.col[r];b.setAttribute("aria-pressed",String(c===cur));
+      b.title="線色"+c;b.innerHTML=`<span class="sw" style="background:${dk&&c===2?"#ffffff":JW_SCR[c]}"></span>${c}`;
+      b.onclick=()=>{if(+$("wcls").value===1)lineAttr.all=c;else lineAttr.col[r]=c;saveLineAttr();buildJwAttr();if(result)draw();};
+      box.append(b);}});
+  document.querySelectorAll("#jwAttr .jwbtns[data-lt]").forEach(box=>{const k=+box.dataset.lt;box.innerHTML="";
+    for(const code of LT_CHOICE[k]){const b=document.createElement("button");b.type="button";
+      b.setAttribute("aria-pressed",String(lineAttr.lt[k]===code));b.title="線種"+code;
+      const da=ltDash(code).map(v=>v*0.75).join(" ");
+      b.innerHTML=`<svg viewBox="0 0 48 6" preserveAspectRatio="none"><line x1="0" y1="3" x2="48" y2="3" stroke="currentColor" stroke-width="2" stroke-dasharray="${da}"/></svg>${JW_LTNAME[code]}`;
+      b.onclick=()=>{lineAttr.lt[k]=code;saveLineAttr();buildJwAttr();if(result)draw();};
+      box.append(b);}});
+}
+$("jwReset").onclick=()=>{lineAttr=JSON.parse(JSON.stringify(LA_DEF));saveLineAttr();buildJwAttr();if(result)draw();};
+$("jwView").onchange=()=>{if(result)draw();};
+const showWidthUI=()=>{const n=+$("wcls").value;$("wLayer").parentElement.hidden=n===1;
+  $("jwRow1").hidden=n!==3;$("jwRow2").hidden=n===1;$("jwLab0").textContent=n===1?"線色":"細線";buildJwAttr();};
 $("wcls").onchange=()=>{showWidthUI();if(result){classifyWidths(result.items,result.dpi,+$("wcls").value);showWidthNote();draw();}};
 showWidthUI();$("curves").onchange=schedule;
 document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{
