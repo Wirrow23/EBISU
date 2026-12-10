@@ -126,6 +126,7 @@ main{display:flex;flex-direction:column;gap:10px;min-width:0}
     <label class="row">水平・垂直に補正 <output id="o-ortho"></output><input type="range" id="ortho" min="0" max="8" step="0.5" value="2"></label>
     <label class="check"><input type="checkbox" id="joint" checked> 線の交点と角を整える</label>
     <label class="check"><input type="checkbox" id="dashes" checked> 破線・一点鎖線・二点鎖線をまとめる</label>
+    <label class="check"><input type="checkbox" id="dims" checked> 寸法線を見つけて、寸法レイヤ（0-8）に分ける</label>
     <label class="pick" for="wcls">線の太さの区別
       <select id="wcls">
         <option value="1">区別しない</option>
@@ -3023,7 +3024,7 @@ function tryCurve(p,closed,P){
 /* ---------- 実行 ---------- */
 function params(){return{mode:document.querySelector('input[name=mode]:checked').value,
   C:+$("c").value,dark:+$("dark").value,block:+$("block").value,speck:+$("speck").value,hole:+$("hole").value,invert:$("invert").checked,
-  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,joint:$("joint").checked,dashes:$("dashes").checked,wcls:+$("wcls").value,ocrConf:+$("ocrConf").value};}
+  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,joint:$("joint").checked,dashes:$("dashes").checked,dims:$("dims").checked,wcls:+$("wcls").value,ocrConf:+$("ocrConf").value};}
 let timer=0;
 function schedule(){clearTimeout(timer);timer=setTimeout(run,180);}
 function run(){
@@ -3070,16 +3071,136 @@ function run(){
     // 線の交点と角を整える（近い端をまとめる・届かない線を延ばす）
     if(P.mode==="center"&&P.joint)cleanJunctions(fin,Math.max(2,dpi/80),Math.max(4,dpi/40));
     classifyWidths(fin,dpi,P.wcls);
+    // 寸法線を見つける（文字の行を探すため、2値画像を作り直す）
+    let dimBoxes=null;
+    if(P.mode==="center"&&P.dims){let b2=buildBinary(P);removeSpecks(b2,P.speck);
+      const F=findTextLines(b2,fin,dpi);b2=null;dimBoxes=findDimensions(fin,F.lines,dpi,F.C);}
     let segs=0,nc=0,na=0,nd=0;
     for(const it of fin){if(it.t==="p"){segs+=it.q.length/2-1;if(it.lt)nd++;}else if(it.t==="c")nc++;else na++;}
-    result={items:fin,segs,nc,na,nd,dpi};applyTextMask();
+    result={items:fin,segs,nc,na,nd,dpi,dimBoxes};markDimTexts();applyTextMask();
     draw();
     const ms=performance.now()-t0;
-    $("stats").innerHTML=`<span>処理画像 <b>${W}×${H}</b> px</span><span>線分 <b>${segs.toLocaleString()}</b></span><span>円 <b>${nc}</b></span><span>円弧 <b>${na}</b></span><span>破線類 <b>${nd}</b></span><span>処理 <b>${ms<10000?Math.round(ms)+"</b> ms":(ms/1000).toFixed(1)+"</b> 秒"}</span>`;
+    $("stats").innerHTML=`<span>処理画像 <b>${W}×${H}</b> px</span><span>線分 <b>${segs.toLocaleString()}</b></span><span>円 <b>${nc}</b></span><span>円弧 <b>${na}</b></span><span>破線類 <b>${nd}</b></span>${dimBoxes?`<span>寸法 <b>${dimBoxes.length}</b></span>`:""}<span>処理 <b>${ms<10000?Math.round(ms)+"</b> ms":(ms/1000).toFixed(1)+"</b> 秒"}</span>`;
     showWidthNote();updateSize();status(resNote());
     }catch(e){console.error(e);result=null;
       status("変換できませんでした（"+(e&&e.message||e)+"）。メモリ不足の場合は「処理の細かさ」を 1/2 にしてください。",true);}
   },30);
+}
+
+/* ---------- 寸法線の認識 ----------
+   寸法 = 文字の行が、一直線の線（寸法線）と平行にすぐ横にあり、文字の両側で引出線や端の印（矢印・点）が線に届いているもの。
+   見つけたものに it.dim=1 を付け、寸法の文字の範囲を返す（{x0,y0,x1,y1,ux,uy}: ux,uy は寸法線の向き） */
+// 文字の行が数字らしいか（形で判断）：数字は1字が1つのかたまりで、背が高く幅が狭い。漢字・かなは画が分かれたり、幅が広かったりする
+function digitLike(T,C){
+  const dims=T.m.map(i=>{const c=C[i],w=c[2]-c[0]+1,h=c[3]-c[1]+1;return T.vert?[w,h]:[h,w];});   // [高さ, 幅]（読む向きで）
+  const hs=dims.map(d=>d[0]).sort((p,q)=>p-q),H=hs[Math.min(hs.length-1,Math.floor(hs.length*0.75))];
+  let n=0,ok=0;
+  for(const [h,w] of dims){if(Math.max(h,w)<=0.35*H)continue;n++;   // カンマ・小数点
+    if(h>=0.6*H&&w/h>=0.08&&w/h<=0.9)ok++;}
+  return n>=2&&ok>=0.6*n;
+}
+function findDimensions(items,lines,dpi,C){
+  const S=[];
+  // 破線類は寸法線にしない（通り芯などの一点鎖線は、寸法の端としてだけ使う）。太線は短いものだけ寸法の印に使う
+  // （古いスキャンでは寸法線が太く写ることがあるので、寸法線には太線も使う）
+  const thick=it=>widthCut&&it.cls===2;
+  items.forEach((it,i)=>{if(it.t!=="p")return;const q=it.q;
+    for(let k=0;k+3<q.length;k+=2){const x0=q[k],y0=q[k+1],x1=q[k+2],y1=q[k+3],L=Math.hypot(x1-x0,y1-y0);if(L<1)continue;
+      let a=Math.atan2(y1-y0,x1-x0);if(a<0)a+=Math.PI;if(a>=Math.PI)a-=Math.PI;S.push({i,x0,y0,x1,y1,L,a,r:-1});}});
+  const G=Math.max(16,dpi*0.2),cells=new Map(),key=(cx,cy)=>cx*100003+cy;
+  S.forEach((s,j)=>{
+    // 長い線は、通るマスだけに入れる
+    const n=Math.max(1,Math.ceil(s.L/(G*0.5)));const seen=new Set();
+    for(let t=0;t<=n;t++){const cx=Math.floor((s.x0+(s.x1-s.x0)*t/n)/G),cy=Math.floor((s.y0+(s.y1-s.y0)*t/n)/G),k=key(cx,cy);if(seen.has(k))continue;seen.add(k);
+      let l=cells.get(k);if(!l)cells.set(k,l=[]);l.push(j);}});
+  const near=(x,y,r)=>{const out=new Set();for(let cx=Math.floor((x-r)/G);cx<=Math.floor((x+r)/G);cx++)for(let cy=Math.floor((y-r)/G);cy<=Math.floor((y+r)/G);cy++){const l=cells.get(key(cx,cy));if(l)for(const j of l)out.add(j);}return out;};
+  const adiff=(a,b)=>{let d=Math.abs(a-b)%Math.PI;return Math.min(d,Math.PI-d);};
+  // 一直線につながる線分を「レール」にまとめる
+  const par=S.map((_,j)=>j),find=j=>{while(par[j]!==j){par[j]=par[par[j]];j=par[j];}return j;};
+  const tolP=Math.max(2,dpi/150),tolG=Math.max(3,dpi/60),A=2.5*Math.PI/180;
+  S.forEach((s,j)=>{if(items[s.i].lt)return;const ux=(s.x1-s.x0)/s.L,uy=(s.y1-s.y0)/s.L;
+    for(const [ex,ey] of [[s.x0,s.y0],[s.x1,s.y1]])for(const k of near(ex,ey,tolG)){if(k<=j||items[S[k].i].lt)continue;const t=S[k];
+      if(adiff(s.a,t.a)>A)continue;
+      const pd=(x,y)=>Math.abs((x-s.x0)*uy-(y-s.y0)*ux);if(pd(t.x0,t.y0)>tolP||pd(t.x1,t.y1)>tolP)continue;
+      const p=(x,y)=>(x-s.x0)*ux+(y-s.y0)*uy,a0=p(t.x0,t.y0),a1=p(t.x1,t.y1);
+      if(Math.min(a0,a1)>s.L+tolG||Math.max(a0,a1)<-tolG)continue;
+      const r1=find(j),r2=find(k);if(r1!==r2)par[r1]=r2;}});
+  const rails=new Map();
+  S.forEach((s,j)=>{const r=find(j);let R=rails.get(r);if(!R)rails.set(r,R={m:[],best:-1});R.m.push(j);if(R.best<0||s.L>S[R.best].L)R.best=j;});
+  for(const R of rails.values()){const b=S[R.best];R.ux=(b.x1-b.x0)/b.L;R.uy=(b.y1-b.y0)/b.L;R.ox=b.x0;R.oy=b.y0;R.a=b.a;
+    let lo=1e9,hi=-1e9;for(const j of R.m){const s=S[j];for(const [x,y] of [[s.x0,s.y0],[s.x1,s.y1]]){const p=(x-R.ox)*R.ux+(y-R.oy)*R.uy;lo=Math.min(lo,p);hi=Math.max(hi,p);}s.r=R;}
+    R.lo=lo;R.hi=hi;R.marks=null;}
+  // レールに交わる線（引出線・斜めの印）と、端の矢印・点の位置（レール上の位置）を集める
+  const tolM=Math.max(3,dpi/50);
+  const marksOf=R=>{if(R.marks)return R.marks;const M=[],seen=new Set();
+    const n=Math.ceil((R.hi-R.lo)/(G*0.5));
+    for(let t=0;t<=n;t++){const p=R.lo+(R.hi-R.lo)*t/n,x=R.ox+R.ux*p,y=R.oy+R.uy*p;
+      for(const k of near(x,y,tolM)){if(seen.has(k))continue;seen.add(k);const s=S[k];if(s.r===R||thick(items[s.i])&&itemLen(items[s.i])>dpi*0.4)continue; // 太線は短いもの（寸法の印）だけ
+        const da=adiff(s.a,R.a);
+        // 交点（レールの直線と線分の直線）
+        const vx=s.x1-s.x0,vy=s.y1-s.y0,den=R.ux*vy-R.uy*vx;
+        if(da>=30*Math.PI/180&&Math.abs(den)>1e-9){
+          const tt=((s.x0-R.ox)*vy-(s.y0-R.oy)*vx)/den,ix=R.ox+R.ux*tt,iy=R.oy+R.uy*tt;
+          const w=Math.max(0,Math.min(1,((ix-s.x0)*vx+(iy-s.y0)*vy)/(s.L*s.L))),dx=s.x0+vx*w-ix,dy=s.y0+vy*w-iy;
+          if(Math.hypot(dx,dy)<=tolM&&tt>=R.lo-tolM&&tt<=R.hi+tolM)M.push({p:tt,k});}
+        else if(da>=8*Math.PI/180&&s.L<=dpi*0.12){ // 矢印の羽：レールの端に片方の端が触れる短い斜めの線
+          for(const [ex,ey] of [[s.x0,s.y0],[s.x1,s.y1]]){const p=(ex-R.ox)*R.ux+(ey-R.oy)*R.uy,d=Math.abs((ex-R.ox)*R.uy-(ey-R.oy)*R.ux);
+            if(d<=tolM&&(Math.abs(p-R.lo)<=tolM||Math.abs(p-R.hi)<=tolM)){M.push({p:Math.abs(p-R.lo)<=tolM?R.lo:R.hi,k});break;}}}}}
+    // 端の点（小さな円）
+    for(const [p] of [[R.lo],[R.hi]]){const x=R.ox+R.ux*p,y=R.oy+R.uy*p;
+      items.forEach((it,i)=>{if(it.t==="c"&&it.r<=dpi*0.03&&Math.hypot(it.cx-x,it.cy-y)<=tolM+it.r)M.push({p,ci:i});});}
+    M.sort((a,b)=>a.p-b.p);return R.marks=M;};
+  const boxes=[],sin20=Math.sin(20*Math.PI/180);
+  for(const T of lines){
+    if(C&&!digitLike(T,C))continue;
+    const cx=(T.x0+T.x1)/2,cy=(T.y0+T.y1)/2,th=T.vert?T.x1-T.x0:T.y1-T.y0,tl=T.vert?T.y1-T.y0:T.x1-T.x0;
+    let best=null;
+    for(const k of near(cx,cy,th*2)){const R=S[k].r;if(!R||items[S[k].i].lt||(best&&best.R===R))continue;
+      if(T.vert?Math.abs(R.ux)>sin20:Math.abs(R.uy)>sin20)continue;
+      const p=(cx-R.ox)*R.ux+(cy-R.oy)*R.uy,d=Math.abs((cx-R.ox)*R.uy-(cy-R.oy)*R.ux);
+      if(d<0.15*th||d>2*th||p-tl*0.4<R.lo||p+tl*0.4>R.hi)continue;
+      if(R.hi-R.lo<tl*0.8)continue;
+      if(!best||d<best.d)best={R,p,d};}
+    if(!best)continue;
+    const{R,p}=best,M=marksOf(R);
+    let L=null,Rt=null;for(const m of M){if(m.p<p-tl*0.3)L=m;else if(m.p>p+tl*0.3&&!Rt)Rt=m;}
+    // 片側に印がなくても、反対側に印があり、線がそこで終わっていれば、線の端を寸法の端とみなす
+    if(L&&!Rt&&R.hi>p+tl*0.5)Rt={p:R.hi,end:1};else if(Rt&&!L&&R.lo<p-tl*0.5)L={p:R.lo,end:1};
+    if(!L||!Rt||Rt.p-L.p<tl*0.8)continue;
+    // 寸法として登録
+    (R.spans||(R.spans=[])).push([L.p-tolM,Rt.p+tolM]);   // 寸法線は最後に、寸法の範囲で覆われる線だけを寸法にする
+    for(const m of [L,Rt]){
+      if(m.end)continue;
+      if(m.ci!==undefined){items[m.ci].dim=1;continue;}
+      const it=items[S[m.k].i];if(!it.lt&&itemLen(it)<=dpi*1.2)it.dim=1;
+      // 同じ位置の矢印の羽・点もまとめる
+      for(const o of M)if(Math.abs(o.p-m.p)<=tolM){if(o.ci!==undefined)items[o.ci].dim=1;else{const it2=items[S[o.k].i];if(!it2.lt&&itemLen(it2)<=dpi*0.12)it2.dim=1;}}}
+    // 文字を線で描いた部分も寸法に入れる
+    const e=0.2*th;
+    items.forEach(it=>{if(it.t!=="p")return;const q=it.q;for(let k=0;k<q.length;k+=2)if(q[k]<T.x0-e||q[k]>T.x1+e||q[k+1]<T.y0-e||q[k+1]>T.y1+e)return;it.dim=1;});
+    // 文字の向き（読む方向）：横書きは右向き、縦向きは上向き
+    let ux=R.ux,uy=R.uy;if(T.vert?uy>0:ux<0){ux=-ux;uy=-uy;}
+    boxes.push({x0:T.x0,y0:T.y0,x1:T.x1,y1:T.y1,ux,uy});
+  }
+  // 線のうち、長さの8割以上が寸法の範囲に入るものを寸法にする（壁など、寸法の外へ長く続く線は入れない）
+  const cov=new Map();
+  for(const R of rails.values()){if(!R.spans)continue;
+    const sp=R.spans.sort((a,b)=>a[0]-b[0]),U=[];for(const x of sp){const l=U[U.length-1];if(l&&x[0]<=l[1])l[1]=Math.max(l[1],x[1]);else U.push([...x]);}
+    for(const j of R.m){const s=S[j];let a=(s.x0-R.ox)*R.ux+(s.y0-R.oy)*R.uy,b=(s.x1-R.ox)*R.ux+(s.y1-R.oy)*R.uy;if(a>b)[a,b]=[b,a];
+      let c=0;for(const u of U)c+=Math.max(0,Math.min(b,u[1])-Math.max(a,u[0]));if(c>0)cov.set(s.i,(cov.get(s.i)||0)+c);}}
+  for(const [i,c] of cov)if(c>=0.8*itemLen(items[i]))items[i].dim=1;
+  return boxes;
+}
+// 読み取った文字が寸法の文字なら、寸法の印と向きを付ける
+function markDimTexts(){
+  const B=result&&result.dimBoxes;if(!B)return;
+  for(const t of texts){t.dim=0;t.rot=undefined;
+    const cx=(t.x0+t.x1)/2,cy=(t.y0+t.y1)/2,b=B.find(b=>cx>=b.x0&&cx<=b.x1&&cy>=b.y0&&cy<=b.y1);if(!b)continue;
+    t.dim=1;let ux=b.ux,uy=b.uy;
+    if(t.ang===-90){ux=-ux;uy=-uy;}            // 上から下へ読む縦向き
+    if(t.ang===0&&ux<0||t.ang===90&&uy>0){ux=-ux;uy=-uy;}
+    const a=Math.atan2(uy,ux),base=t.ang===0?0:t.ang===90?-Math.PI/2:Math.PI/2;
+    if(Math.abs(a-base)>Math.PI/180)t.rot=a;}  // 1°以上傾いた寸法線なら、文字も同じ角度にする
 }
 
 /* ---------- 描画 ---------- */
@@ -3098,10 +3219,10 @@ function draw(){
     // 太さ（細・中・太）と線種（実線・破線・一点鎖線・二点鎖線）ごとにまとめて描く
     const dashOf=lt=>lt===2?[6,4]:lt===5?[12,3,1.5,3]:lt===7?[12,3,1.5,3,1.5,3]:[];
     const groups=new Map();
-    for(const it of items){const lt=it.t==="c"&&it.dash?2:(it.lt||1),k=(it.t==="p"?"p":"c")+"|"+(it.cls||0)+"|"+lt;
+    for(const it of items){const lt=it.t==="c"&&it.dash?2:(it.lt||1),k=(it.dim?"d":it.t==="p"?"p":"c")+"|"+(it.cls||0)+"|"+lt;
       let g=groups.get(k);if(!g)groups.set(k,g=[]);g.push(it);}
     for(const [k,list] of groups){const[kind,cls,lt]=k.split("|"),wf=cls==="2"?2.4:cls==="1"?1.6:1;
-      x.lineWidth=lw*wf;x.strokeStyle=css(kind==="p"?"--vec":"--curve");x.setLineDash(dashOf(+lt).map(v=>v*lw*wf));x.beginPath();
+      x.lineWidth=lw*wf;x.strokeStyle=css(kind==="d"?"--accent":kind==="p"?"--vec":"--curve");x.setLineDash(dashOf(+lt).map(v=>v*lw*wf));x.beginPath();
       for(const it of list){
         if(it.t==="p"){const q=it.q;x.moveTo(q[0],q[1]);for(let i=2;i<q.length;i+=2)x.lineTo(q[i],q[i+1]);}
         else if(it.t==="c"){x.moveTo(it.cx+it.r,it.cy);x.arc(it.cx,it.cy,it.r,0,Math.PI*2);}
@@ -3336,6 +3457,16 @@ const shownItems=()=>result?result.items.filter((_,i)=>!(result.hidden&&result.h
 
 /* 文字1つ分の、Jw_cad の文字データとしての値（用紙上の寸法 mm）を求める */
 function textGeom(t,pxPaper){
+  if(t.rot!==undefined){ // 斜めの寸法線に沿った文字：枠（軸に平行）から、傾いた文字の長さと高さを求める
+    const ux=Math.cos(t.rot),uy=Math.sin(t.rot),ax=Math.abs(ux),ay=Math.abs(uy),det=ax*ax-ay*ay,w=t.x1-t.x0,h=t.y1-t.y0;
+    const along=ax>=ay?w:h,across=ax>=ay?h:w,A=Math.max(ax,ay),B=Math.min(ax,ay);
+    let L=(along*A-across*B)/Math.abs(det),hh=(across*A-along*B)/Math.abs(det);
+    if(Math.abs(det)>0.3&&hh>0.3*across&&L>0){
+      let units=0;for(const ch of t.text)units+=isHalf(ch)?0.5:1;units=Math.max(0.5,units);
+      const vx=uy,vy=-ux,cx=(t.x0+t.x1)/2,cy=(t.y0+t.y1)/2;
+      const sizeY=hh*pxPaper,len=L*pxPaper,sizeX=Math.max(0.4*sizeY,Math.min(1.6*sizeY,len/units));
+      return{bx:cx-ux*L/2-vx*hh/2,by:cy-uy*L/2-vy*hh/2,sizeX,sizeY,len,deg:-t.rot*180/Math.PI};}
+  }
   const vertical=t.ang!==0,h=(vertical?t.x1-t.x0:t.y1-t.y0)*pxPaper,len=(vertical?t.y1-t.y0:t.x1-t.x0)*pxPaper;
   let units=0;for(const ch of t.text)units+=isHalf(ch)?0.5:1;units=Math.max(0.5,units);
   const sizeY=h,sizeX=Math.max(0.4*h,Math.min(1.6*h,len/units));
@@ -3518,7 +3649,7 @@ function findTextLines(b,items,dpi){
     if(px<th*th*0.06)continue;                         // 中身が少なすぎる（点の並び）
     if(px>0.45*w*h)continue;                           // ほとんど黒く塗られたもの（塗りつぶしや模様の一部）
     lines.push({x0,y0,x1:x1+1,y1:y1+1,vert:g.vert,m:g.m});}
-  return{lines,runs:{rs,re,ry,comp,rowStart}};
+  return{lines,runs:{rs,re,ry,comp,rowStart},C};
 }
 // 行の画像（行に属するかたまりだけ）を、文字の高さ hpx になるよう拡大・縮小して描く。rot: 90=時計回り, -90=反時計回り
 function lineCanvas(L,runs,hpx,rot){
@@ -3604,7 +3735,7 @@ async function runOCR(){
   const prog=t=>status(t);
   try{
     const list=eng==="claude"?await ocrClaude(prog):await ocrTess(prog);
-    texts=list;applyTextMask();draw();renderTextList();updateSize();
+    texts=list;markDimTexts();applyTextMask();draw();renderTextList();updateSize();
     status(ocrAbort.signal.aborted?`途中で止めました。それまでに ${texts.length} 件の文字を読み取りました。`:`${texts.length} 件の文字を読み取りました。間違いは右の一覧で直せます。`);
   }catch(e){console.error(e);
     const msg=e&&e.code==="not_granted"?"Claude の利用が許可されなかったため、読み取れませんでした。":e&&e.code==="rate_limited"?"Claude への問い合わせが混み合っています。少し待ってからやり直してください。":(e&&e.message||String(e));
@@ -3632,11 +3763,11 @@ function toMM(){
   const k=pxmm(),H=src.h,kx=k*calib.fx,ky=k*calib.fy,kr=k*(calib.fx+calib.fy)/2; // 寸法で合わせた伸縮を反映
   const out=[];
   for(const it of shownItems()){
-    if(it.t==="p"){const q=it.q,o=new Array(q.length);for(let i=0;i<q.length;i+=2){o[i]=q[i]*kx;o[i+1]=(H-q[i+1])*ky;}out.push({t:"p",q:o,cls:it.cls||0,lt:it.lt||1});}
+    if(it.t==="p"){const q=it.q,o=new Array(q.length);for(let i=0;i<q.length;i+=2){o[i]=q[i]*kx;o[i+1]=(H-q[i+1])*ky;}out.push({t:"p",q:o,cls:it.cls||0,lt:it.lt||1,dim:it.dim||0});}
     else{const cx=it.cx*kx,cy=(H-it.cy)*ky,r=it.r*kr;
-      if(it.t==="c")out.push({t:"c",cx,cy,r,dash:!!it.dash,cls:it.cls||0,lt:it.dash?2:1});
+      if(it.t==="c")out.push({t:"c",cx,cy,r,dash:!!it.dash,cls:it.cls||0,lt:it.dash?2:1,dim:it.dim||0});
       else{const s=-it.sw,ps=-it.a0;let start=s>=0?ps:ps+s;const TAU=2*Math.PI;start=((start%TAU)+TAU)%TAU;
-        out.push({t:"a",cx,cy,r,start,sweep:Math.abs(s),cls:it.cls||0,lt:1});}}
+        out.push({t:"a",cx,cy,r,start,sweep:Math.abs(s),cls:it.cls||0,lt:1,dim:it.dim||0});}}
   }
   return out;
 }
@@ -3660,7 +3791,8 @@ function buildDXF(){
   // 太さを区別するときは、画層を 細線・中線・太線 に分ける。線種は破線 DASHED・一点鎖線 DASHDOT・二点鎖線 DIVIDE
   const nW=+$("wcls").value,LAY=["細線","中線","太線"],layOf=it=>nW===1?"0":LAY[it.cls||0];
   const LTN={1:"CONTINUOUS",2:"DASHED",5:"DASHDOT",7:"DIVIDE"},ltOf=it=>LTN[it.lt||1]||"CONTINUOUS";
-  for(const it of items){const la=layOf(it),ln=ltOf(it);
+  const hasDim=items.some(it=>it.dim);
+  for(const it of items){const la=it.dim?"寸法":layOf(it),ln=ltOf(it);
     if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){const ax=q[i],ay=q[i+1],bx=q[i+2],by=q[i+3];if(ax===bx&&ay===by)continue;
       L.push("0","LINE","8",la,"6",ln,"10",f(ax),"20",f(ay),"30","0.0","11",f(bx),"21",f(by),"31","0.0");}}
     else if(it.t==="c")L.push("0","CIRCLE","8",la,"6",ln,"10",f(it.cx),"20",f(it.cy),"30","0.0","40",f(it.r));
@@ -3669,7 +3801,7 @@ function buildDXF(){
   { // 読み取った文字（実寸 mm）
     const k=pxmm(),H=src.h,S=+$("scale").value||1,fa=(calib.fx+calib.fy)/2;
     for(const t of texts){if(!t.on||!t.text.trim())continue;const g=textGeom(t,k*fa/S);
-      L.push("0","TEXT","8","0","62","7","10",f(g.bx*k*calib.fx),"20",f((H-g.by)*k*calib.fy),"30","0.0","40",f(g.sizeY*S),"1",t.text.replace(/[\r\n]/g," "),"50",f(g.deg<0?g.deg+360:g.deg),"41",f(g.sizeX/g.sizeY));}
+      L.push("0","TEXT","8",t.dim?"寸法":"0","62","7","10",f(g.bx*k*calib.fx),"20",f((H-g.by)*k*calib.fy),"30","0.0","40",f(g.sizeY*S),"1",t.text.replace(/[\r\n]/g," "),"50",f(g.deg<0?g.deg+360:g.deg),"41",f(g.sizeX/g.sizeY));}
   }
   const head=["0","SECTION","2","HEADER","9","$ACADVER","1","AC1009","9","$DWGCODEPAGE","3","ANSI_932","9","$INSUNITS","70","4",
     "9","$EXTMIN","10",f(e.x0),"20",f(e.y0),"30","0.0","9","$EXTMAX","10",f(e.x1),"20",f(e.y1),"30","0.0","0","ENDSEC",
@@ -3680,9 +3812,10 @@ function buildDXF(){
     "0","LTYPE","2","DASHDOT","70","0","3","Dash dot","72","65","73","4","40",f(k_dash*4),"49",f(k_dash*3),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),
     "0","LTYPE","2","DIVIDE","70","0","3","Dash dot dot","72","65","73","6","40",f(k_dash*4.6),"49",f(k_dash*3),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),"49",f(k_dash*0.2),"49",f(-k_dash*0.4),
     "0","ENDTAB",
-    "0","TABLE","2","LAYER","70",String(nW===1?1:4),
+    "0","TABLE","2","LAYER","70",String((nW===1?1:4)+(hasDim||texts.some(t=>t.on&&t.dim)?1:0)),
     "0","LAYER","2","0","70","0","62","7","6","CONTINUOUS",
     ...(nW===1?[]:LAY.flatMap((nm,i)=>["0","LAYER","2",nm,"70","0","62",String([8,7,1][i]),"6","CONTINUOUS"])),
+    ...(hasDim||texts.some(t=>t.on&&t.dim)?["0","LAYER","2","寸法","70","0","62","3","6","CONTINUOUS"]:[]),
     "0","ENDTAB","0","ENDSEC",
     "0","SECTION","2","ENTITIES"];
   return head.concat(L,["0","ENDSEC","0","EOF"]).join("\r\n")+"\r\n";
@@ -3755,7 +3888,8 @@ function buildJWW(){
   db(0);db(0);db(1);dw(0);              // プリンタ原点・倍率・回転
   dw(0);db(3);db(0);db(0);db(0);db(0);  // 目盛
   const sepL=+$("wcls").value!==1&&$("wLayer").checked,lname={1:"thin",2:"medium",3:"thick"};
-  for(let i=0;i<256;i++)w.str(sepL&&lname[i]?lname[i]:"");      // レイヤ名（太さで分けたときは 0-1 thin・0-2 medium・0-3 thick）
+  const dimL=$("dims").checked&&result&&result.dimBoxes&&result.dimBoxes.length;
+  for(let i=0;i<256;i++){if(i===8&&dimL)w.bytes(toSJIS("寸法"));else w.str(sepL&&lname[i]?lname[i]:"");} // レイヤ名（太さで分けたときは 0-1 thin・0-2 medium・0-3 thick、寸法は 0-8）
   for(let i=0;i<16;i++)w.str("");       // レイヤグループ名
   db(0);db(35);dw(0);db(0);             // 日影
   db(0);db(0);                          // 天空図
@@ -3796,7 +3930,7 @@ function buildJWW(){
   const ents=[];
   for(const it of items){
     // 線種（実線1・破線2・一点鎖線5・二点鎖線7）、線色・レイヤは太さの区別で決める
-    const st=it.lt||1,col=jwColor(it.cls||0),lay=jwLayer(it.cls||0);
+    const st=it.lt||1,col=jwColor(it.cls||0),lay=it.dim?8:jwLayer(it.cls||0);
     if(it.t==="p"){const q=it.q;for(let i=0;i+3<q.length;i+=2){if(q[i]===q[i+2]&&q[i+1]===q[i+3])continue;ents.push(["s",q[i]-ox,q[i+1]-oy,q[i+2]-ox,q[i+3]-oy,st,col,lay]);}}
     else if(it.t==="c")ents.push(["e",it.cx-ox,it.cy-oy,it.r,0,2*Math.PI,1,st,col,lay]);
     else ents.push(["e",it.cx-ox,it.cy-oy,it.r,it.start,it.sweep,0,st,col,lay]);
@@ -3805,7 +3939,7 @@ function buildJWW(){
     const pxPaper=pxmm()/S,H=src.h,fa=(calib.fx+calib.fy)/2;
     for(const t of texts){if(!t.on||!t.text.trim())continue;const g=textGeom(t,pxPaper*fa);
       const x0=g.bx*pxPaper*calib.fx-ox,y0=(H-g.by)*pxPaper*calib.fy-oy,rad=g.deg*Math.PI/180;
-      ents.push(["m",x0,y0,x0+g.len*Math.cos(rad),y0+g.len*Math.sin(rad),g.sizeX,g.sizeY,g.deg,toSJIS(t.text.replace(/[\r\n]/g," "))]);}
+      ents.push(["m",x0,y0,x0+g.len*Math.cos(rad),y0+g.len*Math.sin(rad),g.sizeX,g.sizeY,g.deg,toSJIS(t.text.replace(/[\r\n]/g," ")),t.dim?8:0]);}
   }
   ents.sort((a,b)=>a[0]<b[0]?1:a[0]>b[0]?-1:0); // 線→文字→円弧の順
   if(ents.length<0xFFFF)w.u16(ents.length);else{w.u16(0xFFFF);dw(ents.length);}
@@ -3819,7 +3953,7 @@ function buildJWW(){
   for(const en of ents){
     if(en[0]==="s"){tag("CDataSen");base(en[6],en[5],en[7]);db(en[1]);db(en[2]);db(en[3]);db(en[4]);}
     else if(en[0]==="m"){ // 文字：基点位置1（左下）・文字色2・任意サイズ（文字種0）・ＭＳ ゴシック
-      tag("CDataMoji");base(2,1);db(en[1]);db(en[2]);db(en[3]);db(en[4]);dw(0);db(en[5]);db(en[6]);db(0);db(en[7]);
+      tag("CDataMoji");base(2,1,en[9]||0);db(en[1]);db(en[2]);db(en[3]);db(en[4]);dw(0);db(en[5]);db(en[6]);db(0);db(en[7]);
       w.bytes(FONT_SJIS);w.bytes(en[8]);}
     else{tag("CDataEnko");base(en[8],en[7],en[9]);db(en[1]);db(en[2]);db(en[3]);db(en[4]);db(en[5]);db(0);db(1);dw(en[6]);}
   }
@@ -3871,7 +4005,7 @@ $("b-copy").onclick=async()=>{if(!result)return;const d=buildDXF();
 function status(t,err){const s=$("status");s.textContent=t;s.classList.toggle("err",!!err);}
 const outs={ocrConf:v=>v,hole:v=>v==0?"なし":v+" px²",dark:v=>v>=250?"なし":v,ctol:v=>"×"+(+v).toFixed(1),c:v=>v,block:v=>v+" px",speck:v=>v==0?"なし":v+" px²",eps:v=>(+v).toFixed(1)+" px",spur:v=>v==0?"なし":v+" px",ortho:v=>v==0?"なし":v+"°"};
 for(const id in outs){const el=$(id),o=$("o-"+id);const up=()=>o.textContent=outs[id](el.value);up();el.addEventListener("input",()=>{up();schedule();});}
-$("invert").onchange=schedule;$("joint").onchange=schedule;$("dashes").onchange=schedule;
+$("invert").onchange=schedule;$("joint").onchange=schedule;$("dashes").onchange=schedule;$("dims").onchange=schedule;
 // 線色の選択肢（Jw_cad の線色1〜8）
 for(const [id,def] of [["colThin",1],["colMid",2],["colThick",3]]){const sel=$(id);
   for(let c=1;c<=8;c++){const o=document.createElement("option");o.value=c;o.textContent="線色"+c;if(c===def)o.selected=true;sel.append(o);}}
