@@ -121,6 +121,7 @@ main{display:flex;flex-direction:column;gap:10px;min-width:0}
     <label class="row">単純化 <output id="o-eps"></output><input type="range" id="eps" min="0.3" max="6" step="0.1" value="1.5"></label>
     <label class="row">短いヒゲを消す <output id="o-spur"></output><input type="range" id="spur" min="0" max="40" value="8"></label>
     <label class="row">水平・垂直に補正 <output id="o-ortho"></output><input type="range" id="ortho" min="0" max="8" step="0.5" value="2"></label>
+    <label class="check"><input type="checkbox" id="joint" checked> 線の交点と角を整える</label>
     <label class="check"><input type="checkbox" id="curves" checked> 円・円弧を認識する</label>
     <label class="row">円とみなす精度 <output id="o-ctol"></output><input type="range" id="ctol" min="0.5" max="4" step="0.1" value="1.5"></label>
   </fieldset>
@@ -2709,6 +2710,122 @@ function snapOrtho(q,degTol){
   return q;
 }
 
+/* ---------- ② 直線の当てはめ直し ---------- */
+// rdp で残る点の番号（区切り）を返す
+function rdpIdx(pts,eps,s0=0,e0=pts.length/2-1){
+  const keep=[s0,e0],st=[[s0,e0]];
+  while(st.length){const [s,e]=st.pop();const ax=pts[s*2],ay=pts[s*2+1],bx=pts[e*2],by=pts[e*2+1];
+    const dx=bx-ax,dy=by-ay,L=Math.hypot(dx,dy);let md=0,mi=-1;
+    for(let i=s+1;i<e;i++){const d=L>1e-9?Math.abs(dy*pts[i*2]-dx*pts[i*2+1]+bx*ay-by*ax)/L:Math.hypot(pts[i*2]-ax,pts[i*2+1]-ay);if(d>md){md=d;mi=i;}}
+    if(md>eps&&mi>0){keep.push(mi);st.push([s,mi],[mi,e]);}}
+  return keep.sort((a,b)=>a-b);
+}
+// 点の並び pts の s〜e 番に、最小二乗の直線を当てはめる。向きは s→e。ortho（ラジアン）以内なら水平・垂直にそろえる
+function fitLine(pts,s,e,ortho){
+  let n=0,mx=0,my=0;for(let i=s;i<=e;i++){mx+=pts[i*2];my+=pts[i*2+1];n++;}mx/=n;my/=n;
+  let sxx=0,syy=0,sxy=0;for(let i=s;i<=e;i++){const u=pts[i*2]-mx,v=pts[i*2+1]-my;sxx+=u*u;syy+=v*v;sxy+=u*v;}
+  const th=0.5*Math.atan2(2*sxy,sxx-syy);let ux=Math.cos(th),uy=Math.sin(th);
+  if((pts[e*2]-pts[s*2])*ux+(pts[e*2+1]-pts[s*2+1])*uy<0){ux=-ux;uy=-uy;}
+  if(ortho>0){const a=Math.atan2(uy,ux),q=Math.round(a/(Math.PI/2))*(Math.PI/2);
+    if(Math.abs(a-q)<ortho){ux=Math.round(Math.cos(q));uy=Math.round(Math.sin(q));}}
+  let md=0;for(let i=s;i<=e;i++){const d=Math.abs((pts[i*2]-mx)*uy-(pts[i*2+1]-my)*ux);if(d>md)md=d;}
+  return{x:mx,y:my,ux,uy,s,e,md};
+}
+const projOn=(L,x,y)=>{const t=(x-L.x)*L.ux+(y-L.y)*L.uy;return[L.x+t*L.ux,L.y+t*L.uy];};
+function crossLines(A,B){const den=A.ux*B.uy-A.uy*B.ux;if(Math.abs(den)<1e-9)return null;
+  const t=((B.x-A.x)*B.uy-(B.y-A.y)*B.ux)/den;return[A.x+t*A.ux,A.y+t*A.uy];}
+// 画素の並び（細線化した線）を、きれいな折れ線にする
+function fitPoly(pts,eps,orthoDeg){
+  const n=pts.length/2;if(n<2)return Array.from(pts);
+  const ortho=orthoDeg*Math.PI/180;
+  let cut=rdpIdx(pts,eps);
+  let lines=[];for(let k=0;k+1<cut.length;k++)lines.push(fitLine(pts,cut[k],cut[k+1],ortho));
+  // ほぼ一直線に続く区間をまとめる（区切りを外しても、当てはめのずれが許容内なら1本にする）
+  let merged=true;
+  while(merged&&lines.length>1){merged=false;
+    let best=-1,bestMd=Infinity;
+    for(let k=0;k+1<lines.length;k++){const A=lines[k],B=lines[k+1];
+      if(A.ux*B.ux+A.uy*B.uy<0.985)continue; // 10°より大きく曲がるものはまとめない
+      const C=fitLine(pts,A.s,B.e,ortho);if(C.md<=eps*1.15&&C.md<bestMd){bestMd=C.md;best=k;}}
+    if(best>=0){lines.splice(best,2,fitLine(pts,lines[best].s,lines[best+1].e,ortho));merged=true;}}
+  // 角を切り落としたような短い区間（細線化で角が欠けたもの）は、前後の線の交点に置き換える
+  const chamfer=Math.max(3,eps*2.5);
+  for(let k=1;k+1<lines.length;k++){const A=lines[k-1],M=lines[k],B=lines[k+1];
+    const len=Math.hypot(pts[M.e*2]-pts[M.s*2],pts[M.e*2+1]-pts[M.s*2+1]);if(len>chamfer)continue;
+    if(Math.abs(A.ux*B.uy-A.uy*B.ux)<0.5)continue; // 前後の線がほぼ平行なら角ではない
+    const X=crossLines(A,B);if(!X)continue;
+    const cx=(pts[M.s*2]+pts[M.e*2])/2,cy=(pts[M.s*2+1]+pts[M.e*2+1])/2;
+    if(Math.hypot(X[0]-cx,X[1]-cy)>chamfer*1.5)continue;
+    A.e=M.e;lines.splice(k,1);k--;}
+  // 頂点：始点・終点は直線上に下ろした点、途中は前後の直線の交点
+  const out=[];const p0=projOn(lines[0],pts[0],pts[1]);out.push(p0[0],p0[1]);
+  for(let k=0;k+1<lines.length;k++){const A=lines[k],B=lines[k+1],vx=pts[A.e*2],vy=pts[A.e*2+1];
+    let X=Math.abs(A.ux*B.uy-A.uy*B.ux)>0.17?crossLines(A,B):null; // 10°以上曲がるときだけ交点を使う
+    if(!X||Math.hypot(X[0]-vx,X[1]-vy)>Math.max(eps*3,4)){const a=projOn(A,vx,vy),b=projOn(B,vx,vy);X=[(a[0]+b[0])/2,(a[1]+b[1])/2];}
+    out.push(X[0],X[1]);}
+  const L=lines[lines.length-1],pe=projOn(L,pts[n*2-2],pts[n*2-1]);out.push(pe[0],pe[1]);
+  return out;
+}
+
+/* ---------- ① 線の交点と角の整理 ---------- */
+// 折れ線の端の情報：位置、端の区間の直線（向きは線の外へ）、区間の長さ
+function endInfo(q,at){
+  const n=q.length/2,i=at?n-1:0,j=at?n-2:1;
+  const x=q[i*2],y=q[i*2+1],px=q[j*2],py=q[j*2+1],L=Math.hypot(x-px,y-py)||1;
+  return{x,y,ux:(x-px)/L,uy:(y-py)/L,len:L};
+}
+function setEnd(q,at,x,y){const i=at?q.length-2:0;q[i]=x;q[i+1]=y;}
+// 線どうしの交わり方を整える。r: 同じ交点とみなす距離、ext: 届いていない端を延ばす最大の長さ
+function cleanJunctions(items,r,ext){
+  const polys=[];items.forEach(it=>{if(it.t==="p"&&it.q.length>=4)polys.push(it.q);});
+  // 1) 近い端をまとめ、端の区間の直線がいちばんよく交わる点に集める（角・T字・十字をきちんと交わらせる）
+  const E=[];polys.forEach((q,pi)=>{for(const at of [0,1])E.push({pi,at,...endInfo(q,at)});});
+  const par=E.map((_,i)=>i),find=i=>{while(par[i]!==i){par[i]=par[par[i]];i=par[i];}return i;};
+  const cell=Math.max(2,r),grid=new Map(),key=(x,y)=>Math.floor(x/cell)+","+Math.floor(y/cell);
+  E.forEach((e,i)=>{const gx=Math.floor(e.x/cell),gy=Math.floor(e.y/cell);
+    for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){const l=grid.get((gx+dx)+","+(gy+dy));if(!l)continue;
+      for(const j of l)if(Math.hypot(E[j].x-e.x,E[j].y-e.y)<=r){const a=find(i),b=find(j);if(a!==b)par[a]=b;}}
+    const k=key(e.x,e.y);let l=grid.get(k);if(!l)grid.set(k,l=[]);l.push(i);});
+  const groups=new Map();E.forEach((e,i)=>{const g=find(i);let l=groups.get(g);if(!l)groups.set(g,l=[]);l.push(i);});
+  const joined=new Uint8Array(E.length);let nJoin=0;
+  for(const g of groups.values()){
+    if(g.length<2)continue;
+    // 1本の線の両端だけのまとまり（小さな点や短い画）は動かさない。まとめると消えてしまうため
+    if(g.every(i=>E[i].pi===E[g[0]].pi))continue;
+    let mx=0,my=0;for(const i of g){mx+=E[i].x;my+=E[i].y;}mx/=g.length;my/=g.length;
+    // 各端の直線までの距離の二乗和が最小になる点（長い区間ほど重く見る）
+    let a11=0,a12=0,a22=0,b1=0,b2=0;
+    for(const i of g){const e=E[i],w=Math.min(e.len,8*r),nx=-e.uy,ny=e.ux,c=nx*e.x+ny*e.y;
+      a11+=w*nx*nx;a12+=w*nx*ny;a22+=w*ny*ny;b1+=w*nx*c;b2+=w*ny*c;}
+    const det=a11*a22-a12*a12,tr=a11+a22;let X=[mx,my];
+    if(det>1e-6*tr*tr){const x=(b1*a22-b2*a12)/det,y=(a11*b2-a12*b1)/det;if(Math.hypot(x-mx,y-my)<=2*r)X=[x,y];}
+    for(const i of g){setEnd(polys[E[i].pi],E[i].at,X[0],X[1]);joined[i]=1;}
+    nJoin++;
+  }
+  // 2) どこにもつながっていない端は、その向きに少し延ばして、近くの線に届けば交点まで延ばす（T字の届かない線）
+  const segGrid=new Map(),sc=Math.max(8,ext*2);
+  polys.forEach((q,pi)=>{for(let k=0;k+3<q.length;k+=2){
+    const x0=Math.min(q[k],q[k+2]),x1=Math.max(q[k],q[k+2]),y0=Math.min(q[k+1],q[k+3]),y1=Math.max(q[k+1],q[k+3]);
+    for(let gx=Math.floor(x0/sc);gx<=Math.floor(x1/sc);gx++)for(let gy=Math.floor(y0/sc);gy<=Math.floor(y1/sc);gy++){
+      const kk=gx+","+gy;let l=segGrid.get(kk);if(!l)segGrid.set(kk,l=[]);l.push(pi,k);}}});
+  let nExt=0;
+  E.forEach((e,i)=>{
+    if(joined[i]||e.len<ext*2)return; // 文字の画のような短い線は延ばさない
+    const q0=polys[e.pi],now=endInfo(q0,e.at),ex=now.x+now.ux*ext,ey=now.y+now.uy*ext;
+    let best=Infinity,bx=0,by=0;
+    for(let gx=Math.floor(Math.min(now.x,ex)/sc);gx<=Math.floor(Math.max(now.x,ex)/sc);gx++)
+      for(let gy=Math.floor(Math.min(now.y,ey)/sc);gy<=Math.floor(Math.max(now.y,ey)/sc);gy++){
+        const l=segGrid.get(gx+","+gy);if(!l)continue;
+        for(let t=0;t<l.length;t+=2){const pi=l[t],k=l[t+1];if(pi===e.pi)continue;const q=polys[pi];
+          const ax=q[k],ay=q[k+1],bx2=q[k+2],by2=q[k+3],dx=bx2-ax,dy=by2-ay;
+          const den=now.ux*dy-now.uy*dx;if(Math.abs(den)<1e-6)continue;
+          const s=((ax-now.x)*dy-(ay-now.y)*dx)/den,u=((ax-now.x)*now.uy-(ay-now.y)*now.ux)/den;
+          if(s>0&&s<=ext&&u>=-0.02&&u<=1.02&&s<best){best=s;bx=now.x+now.ux*s;by=now.y+now.uy*s;}}}
+    if(best<Infinity){setEnd(q0,e.at,bx,by);nExt++;}
+  });
+  return{nJoin,nExt};
+}
+
 /* ---------- 円・円弧の当てはめ（Kasa法） ---------- */
 function fitCircle(p){
   const n=p.length/2;let mx=0,my=0;for(let i=0;i<n;i++){mx+=p[i*2];my+=p[i*2+1];}mx/=n;my/=n;
@@ -2747,7 +2864,7 @@ function tryCurve(p,closed,P){
 /* ---------- 実行 ---------- */
 function params(){return{mode:document.querySelector('input[name=mode]:checked').value,
   C:+$("c").value,dark:+$("dark").value,block:+$("block").value,speck:+$("speck").value,hole:+$("hole").value,invert:$("invert").checked,
-  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,ocrConf:+$("ocrConf").value};}
+  eps:+$("eps").value,spur:+$("spur").value,ortho:+$("ortho").value,curves:$("curves").checked,ctol:+$("ctol").value,joint:$("joint").checked,ocrConf:+$("ocrConf").value};}
 let timer=0;
 function schedule(){clearTimeout(timer);timer=setTimeout(run,180);}
 function run(){
@@ -2762,7 +2879,8 @@ function run(){
     const tr=trace(thin(b));b=null;
     const chains=pruneSpurs(tr.chains,P.spur);
     const items=[];
-    const addPoly=pts=>{let q=rdp(pts,P.eps);if(P.ortho>0&&P.mode==="center")q=snapOrtho(q,P.ortho);items.push({t:"p",q});};
+    // 直線を当てはめ直して折れ線にする（水平・垂直の補正もここで行う）
+    const addPoly=pts=>{const q=P.mode==="center"?fitPoly(pts,P.eps,P.ortho):rdp(pts,P.eps);items.push({t:"p",q});};
     const dpi=(+$("dpi").value||300)*src.shrink;
     const {strokes,junk}=buildStrokes(chains,tr.PW,Math.max(2,Math.round(dpi/130)));
     const done=new Uint8Array(chains.length);
@@ -2784,6 +2902,8 @@ function run(){
         if(a)items.push(a);else addPoly(piece);
       }
     });
+    // 線の交点と角を整える（近い端をまとめる・届かない線を延ばす）
+    if(P.mode==="center"&&P.joint)cleanJunctions(items,Math.max(2,dpi/80),Math.max(4,dpi/40));
     const fin=P.curves?groupDashedCircles(items,P,dpi):items;
     let segs=0,nc=0,na=0;
     for(const it of fin){if(it.t==="p")segs+=it.q.length/2-1;else if(it.t==="c")nc++;else na++;}
@@ -3487,7 +3607,7 @@ $("b-copy").onclick=async()=>{if(!result)return;const d=buildDXF();
 function status(t,err){const s=$("status");s.textContent=t;s.classList.toggle("err",!!err);}
 const outs={ocrConf:v=>v,hole:v=>v==0?"なし":v+" px²",dark:v=>v>=250?"なし":v,ctol:v=>"×"+(+v).toFixed(1),c:v=>v,block:v=>v+" px",speck:v=>v==0?"なし":v+" px²",eps:v=>(+v).toFixed(1)+" px",spur:v=>v==0?"なし":v+" px",ortho:v=>v==0?"なし":v+"°"};
 for(const id in outs){const el=$(id),o=$("o-"+id);const up=()=>o.textContent=outs[id](el.value);up();el.addEventListener("input",()=>{up();schedule();});}
-$("invert").onchange=schedule;$("curves").onchange=schedule;
+$("invert").onchange=schedule;$("joint").onchange=schedule;$("curves").onchange=schedule;
 document.querySelectorAll('input[name=mode]').forEach(r=>r.onchange=()=>{
   $("modeHint").textContent=r.value==="center"?"図面向け。太さのある線を1本の線にします。":"ロゴ・イラスト向け。黒い部分の外形をなぞります。";schedule();});
 ["showImg","showVec","showNodes"].forEach(id=>$(id).onchange=draw);
