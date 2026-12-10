@@ -185,7 +185,7 @@ main{display:flex;flex-direction:column;gap:10px;min-width:0}
         <option value="claude">Claude（高精度・claude.ai 上で）</option>
       </select></label>
     <p class="hint" id="ocrNote"></p>
-    <label class="row" id="ocrConfRow">OCRの自信の下限 <output id="o-ocrConf"></output><input type="range" id="ocrConf" min="20" max="95" step="5" value="80"></label>
+    <label class="row" id="ocrConfRow">OCRの自信の下限 <output id="o-ocrConf"></output><input type="range" id="ocrConf" min="20" max="95" step="5" value="45"></label>
     <div class="btns"><button id="b-ocr">文字を読み取る</button><button id="b-ocrStop" hidden>止める</button></div>
     <p class="hint num" id="textCount"></p>
     <div class="tlist" id="textList"></div>
@@ -3296,65 +3296,8 @@ function toSJIS(str){
 }
 const isHalf=ch=>{const c=ch.codePointAt(0);return c<0x80||(c>=0xFF61&&c<=0xFF9F);};
 
-/* 線の画像から、文字ぐらいの大きさのかたまり（文字の部品）の範囲を集める。大きなかたまり（線や枠）を消した画像も作る */
-function textComponents(b,maxSide,makeClean){
-  const{a,PW,PH}=b;
-  let R=0;for(let i=1;i<a.length;i++)if(a[i]&&!a[i-1])R++;
-  const rs=new Int32Array(R),re=new Int32Array(R),ry=new Int32Array(R),par=new Int32Array(R);
-  const rowStart=new Int32Array(PH+1);let k=0;
-  for(let y=0;y<PH;y++){rowStart[y]=k;const o=y*PW;
-    for(let x=0;x<PW;x++){if(a[o+x]){rs[k]=x;let e=x;while(e+1<PW&&a[o+e+1])e++;re[k]=e;ry[k]=y;par[k]=k;k++;x=e;}}}
-  rowStart[PH]=k;
-  const find=i=>{while(par[i]!==i){par[i]=par[par[i]];i=par[i];}return i;};
-  for(let y=1;y<PH;y++){let i=rowStart[y-1],j=rowStart[y];const iE=rowStart[y],jE=rowStart[y+1];
-    while(i<iE&&j<jE){if(rs[i]<=re[j]+1&&rs[j]<=re[i]+1){const p=find(i),q=find(j);if(p!==q)par[p]=q;}if(re[i]<re[j])i++;else j++;}}
-  const bx0=new Int32Array(R).fill(1<<30),by0=new Int32Array(R).fill(1<<30),bx1=new Int32Array(R).fill(-1),by1=new Int32Array(R).fill(-1);
-  for(let i=0;i<R;i++){const r=find(i);if(rs[i]<bx0[r])bx0[r]=rs[i];if(re[i]>bx1[r])bx1[r]=re[i];if(ry[i]<by0[r])by0[r]=ry[i];if(ry[i]>by1[r])by1[r]=ry[i];}
-  const boxes=[];
-  for(let i=0;i<R;i++)if(par[i]===i){const w=bx1[i]-bx0[i]+1,h=by1[i]-by0[i]+1;
-    if(Math.max(w,h)<=maxSide)boxes.push([bx0[i]-1,by0[i]-1,bx1[i]-1,by1[i]-1]);}
-  let clean=null;
-  if(makeClean){clean=new Uint8Array(a.length);
-    for(let i=0;i<R;i++){const r=find(i);if(Math.max(bx1[r]-bx0[r],by1[r]-by0[r])+1<=maxSide)clean.fill(1,ry[i]*PW+rs[i],ry[i]*PW+re[i]+1);}}
-  return{boxes,clean};
-}
-// 画像の一部（処理画像の座標 x,y,w,h）を scale 倍に縮めた白黒画像として canvas に描く。rot=90 で時計回りに回す
-function tileCanvas(a,PW,x,y,w,h,scale,rot){
-  const W=Math.max(1,Math.round(w*scale)),H=Math.max(1,Math.round(h*scale)),img=new ImageData(W,H),p=img.data;
-  const inv=1/scale;
-  for(let Y=0;Y<H;Y++){const sy0=y+Math.floor(Y*inv),sy1=Math.max(sy0+1,y+Math.floor((Y+1)*inv));
-    for(let X=0;X<W;X++){const sx0=x+Math.floor(X*inv),sx1=Math.max(sx0+1,x+Math.floor((X+1)*inv));
-      let s=0,n=0;for(let yy=sy0;yy<sy1;yy++){const o=(yy+1)*PW+1;for(let xx=sx0;xx<sx1;xx++){s+=a[o+xx]||0;n++;}}
-      const v=255-Math.round(255*Math.min(1,s/n*1.6)),j=(Y*W+X)*4;p[j]=p[j+1]=p[j+2]=v;p[j+3]=255;}}
-  const c=document.createElement("canvas");
-  if(!rot){c.width=W;c.height=H;c.getContext("2d").putImageData(img,0,0);return c;}
-  const t=document.createElement("canvas");t.width=W;t.height=H;t.getContext("2d").putImageData(img,0,0);
-  c.width=H;c.height=W;const x2=c.getContext("2d");x2.translate(H,0);x2.rotate(Math.PI/2);x2.drawImage(t,0,0);return c;
-}
-// 重なりを持たせて画像を区切る
-function tileGrid(W,H,T,ov){const out=[];
-  for(let y=0;;y+=T-ov){for(let x=0;;x+=T-ov){out.push([x,y,Math.min(T,W-x),Math.min(T,H-y)]);if(x+T>=W)break;}if(y+T>=H)break;}
-  return out;}
 const canvasBlob=c=>new Promise((ok,ng)=>c.toBlob(b=>b?ok(b):ng(new Error("画像を作れませんでした")),"image/png"));
 
-/* 大まかな位置を、実際の文字のかたまりに合わせて補正する */
-function makeGrid(boxes,cell){const g=new Map();boxes.forEach((b,i)=>{const cx=(b[0]+b[2])/2,cy=(b[1]+b[3])/2,k=Math.floor(cx/cell)+","+Math.floor(cy/cell);let l=g.get(k);if(!l)g.set(k,l=[]);l.push(i);});return g;}
-function snapToInk(t,boxes,grid,cell){
-  // 文字の高さの見込み。これより大きなかたまり（線の一部など）は文字に含めない
-  const hEst=t.ang!==0?t.x1-t.x0:t.y1-t.y0,m=Math.max(4,0.2*hEst);
-  const X0=t.x0-m,Y0=t.y0-m,X1=t.x1+m,Y1=t.y1+m;
-  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9,n=0;
-  for(let gx=Math.floor(X0/cell);gx<=Math.floor(X1/cell);gx++)for(let gy=Math.floor(Y0/cell);gy<=Math.floor(Y1/cell);gy++){
-    const l=grid.get(gx+","+gy);if(!l)continue;
-    for(const i of l){const b=boxes[i],cx=(b[0]+b[2])/2,cy=(b[1]+b[3])/2;
-      if(cx<X0||cx>X1||cy<Y0||cy>Y1)continue;
-      if(Math.max(b[2]-b[0],b[3]-b[1])>1.4*hEst+2)continue;
-      x0=Math.min(x0,b[0]);y0=Math.min(y0,b[1]);x1=Math.max(x1,b[2]+1);y1=Math.max(y1,b[3]+1);n++;}}
-  if(!n)return null;
-  // 補正は元の範囲の少し外までに留める
-  const L=0.35*hEst;
-  return{...t,x0:Math.max(x0,t.x0-L),y0:Math.max(y0,t.y0-L),x1:Math.min(x1,t.x1+L),y1:Math.min(y1,t.y1+L)};
-}
 // 文字として不自然なもの（記号だけ、文字数と大きさが合わない）を外す。破線や線の切れ端を文字と取り違えた結果を落とすため
 const JUNK=/^[\sー一－―‐\-_|｜・.,，、。'"`~〜()（）\[\]「」\/\\:;：；*＊=＝+＋<>＜＞!！?？°゜]*$/;
 function plausible(t){
@@ -3384,7 +3327,8 @@ function applyTextMask(){
     const inside=(x,y)=>on.some(t=>{const s=Math.min(t.x1-t.x0,t.y1-t.y0)*0.2+2;return x>=t.x0-s&&x<=t.x1+s&&y>=t.y0-s&&y<=t.y1+s;});
     result.items.forEach((it,i)=>{
       if(it.t==="p"){let all=true;for(let k=0;k<it.q.length;k+=2)if(!inside(it.q[k],it.q[k+1])){all=false;break;}if(all)hid[i]=1;}
-      else{const r=it.r;if(inside(it.cx-r,it.cy-r)&&inside(it.cx+r,it.cy+r))hid[i]=1;}});
+      else if(it.t==="c"){const r=it.r;if(inside(it.cx-r,it.cy-r)&&inside(it.cx+r,it.cy+r))hid[i]=1;}
+      else{let all=true;for(const f of [0,0.25,0.5,0.75,1]){const a=it.a0+it.sw*f;if(!inside(it.cx+it.r*Math.cos(a),it.cy+it.r*Math.sin(a))){all=false;break;}}if(all)hid[i]=1;}});
   }
   result.hidden=hid;
 }
@@ -3401,47 +3345,67 @@ function textGeom(t,pxPaper){
   return{bx,by,sizeX,sizeY,len,deg:t.ang};
 }
 
-/* ---- Claude で読む ---- */
+/* ---- Claude で読む ----
+   文字の行を見つけてから、行の画像を番号つきで1枚の紙に並べて送り、番号ごとに読んでもらう */
 let sampleFn=null,ocrAbort=null;
 (async()=>{try{if(window.claude&&claude.use){sampleFn=await claude.use("sample");}}catch(e){}
   updateEngineNote();})();
-const CLAUDE_PROMPT=(W,H)=>`これは図面（建築・土木・設備）をスキャンした画像の一部です。画像の大きさは 幅${W} × 高さ${H} ピクセルです。
-画像の中のすべての文字列を読み取ってください。寸法値（例: 4,000 や φ1200）、注記、部屋名、表題欄の文字、丸の中の番号も含めます。
-1行ごと（ひとまとまりの文字列ごと）に1要素とし、JSON 配列だけを出力してください。説明は書かないでください。
-形式: [{"t":"文字列","b":[左,上,右,下],"r":0}]
-- b は文字列を囲む四角形の、この画像のピクセル座標（左上が原点）。できるだけ正確に
-- r は文字の向き: 0=左から右の横書き / 90=下から上へ読む（反時計回りに90°回転）/ -90=上から下へ読む（時計回りに90°回転）/ "v"=縦書き
-- 読めない文字、印鑑、ハッチングや模様は含めない。文字が無ければ [] を返す`;
+const CLAUDE_PROMPT=n=>`これは図面（建築・土木・上下水道の設備）をスキャンした画像から切り出した部分を、${n}個並べた紙です。
+各部分の左にある青い四角の番号と、その右の白い枠の中身が対応します。
+枠の中に書かれた文字を、番号ごとに読み取ってください。寸法値（例: 4,000、φ1350、+3.790）、注記、機器名、部屋名、丸の中の記号も読みます。
+JSON 配列だけを出力してください。説明は書かないでください。
+形式: [{"n":番号,"t":"読み取った文字","f":0}]
+- f は向き: 0=そのまま読める / 180=上下逆さまに見える（逆さまのまま正しい順に読んで t に入れる）
+- 線や模様の一部、印鑑、汚れなど、文字でないものは t を "" にする
+- 一部しか読めない文字は、読める部分だけを入れる`;
+// 行の画像を番号つきで紙に並べる。戻り値: [{canvas, items:[行番号…]}]
+function claudeSheets(lines,runs){
+  const W=1560,H=1560,hp=34,gap=8,lab=44,sheets=[];
+  let cur=null,x=0,y=0;
+  const newSheet=()=>{const c=document.createElement("canvas");c.width=W;c.height=H;const g=c.getContext("2d");g.fillStyle="#d8d8d8";g.fillRect(0,0,W,H);
+    cur={canvas:c,g,items:[]};sheets.push(cur);x=gap;y=gap;};
+  newSheet();
+  lines.forEach((L,i)=>{
+    let c=lineCanvas(L,runs,hp,L.vert?90:0);
+    if(c.width>W-lab-3*gap){const s=(W-lab-3*gap)/c.width,d=document.createElement("canvas");d.width=Math.round(c.width*s);d.height=Math.max(1,Math.round(c.height*s));
+      d.getContext("2d").drawImage(c,0,0,d.width,d.height);c=d;}
+    const rowH=hp*1.8;
+    if(x+lab+c.width+gap>W){x=gap;y+=rowH+gap;}
+    if(y+rowH>H||cur.items.length>=120){newSheet();}
+    const g=cur.g,n=cur.items.length+1;
+    g.fillStyle="#1f5fa8";g.fillRect(x,y,lab-4,rowH);g.fillStyle="#fff";g.font="bold 18px sans-serif";g.textAlign="center";g.textBaseline="middle";g.fillText(String(n),x+(lab-4)/2,y+rowH/2);
+    g.fillStyle="#fff";g.fillRect(x+lab,y,c.width,rowH);g.drawImage(c,x+lab,y+(rowH-c.height)/2);
+    cur.items.push(i);x+=lab+c.width+gap;});
+  // 使っていない下の部分を切り詰める
+  for(const s of sheets){const used=y+hp*1.8+gap;if(s===cur&&used<H){const c=document.createElement("canvas");c.width=W;c.height=Math.ceil(used);c.getContext("2d").drawImage(s.canvas,0,0);s.canvas=c;}delete s.g;}
+  return sheets;
+}
 async function ocrClaude(prog){
   if(!sampleFn)throw new Error("Claude での読み取りは claude.ai 上のツールでだけ使えます。");
   const lim=await sampleFn.limits().catch(()=>null);
   if(!lim||!lim.images)throw new Error("この画面では Claude に画像を送れません。");
   const P=params();let b=buildBinary(P);removeSpecks(b,P.speck);
-  const dpi=(+$("dpi").value||300)*src.shrink,maxChar=Math.max(12,dpi*0.5);
-  const {boxes}=textComponents(b,maxChar,false),cell=Math.max(32,maxChar),grid=makeGrid(boxes,cell);
-  const W=src.w,H=src.h,T=Math.min(Math.max(W,H),Math.round(dpi*7)),ov=Math.round(dpi*0.4); // 1枚 約18cm角、重なり約1cm
-  const uniq=tileGrid(W,H,T,ov),maxSide=1568;
-  const found=[];let done=0;
-  const one=async([x,y,w,h])=>{
+  const dpi=(+$("dpi").value||300)*src.shrink;
+  prog("文字の行を探しています…");await new Promise(r=>setTimeout(r,0));
+  const {lines,runs}=findTextLines(b,result&&result.items,dpi);b=null;
+  const sheets=claudeSheets(lines,runs),found=[];let done=0;
+  const one=async sh=>{
     if(ocrAbort.signal.aborted)return;
-    const s=Math.min(1,maxSide/Math.max(w,h)),c=tileCanvas(b.a,b.PW,x,y,w,h,s,false),blob=await canvasBlob(c);
-    let arr;
-    try{arr=await sampleFn.json(CLAUDE_PROMPT(c.width,c.height),{images:[blob],signal:ocrAbort.signal,modelTier:"default"});}
+    const blob=await canvasBlob(sh.canvas);let arr;
+    try{arr=await sampleFn.json(CLAUDE_PROMPT(sh.items.length),{images:[blob],signal:ocrAbort.signal,modelTier:"default"});}
     catch(e){if(e&&e.code==="cancelled")return;if(e&&(e.code==="not_granted"||e.code==="rate_limited"||e.code==="images_unavailable"))throw e;arr=[];}
     if(Array.isArray(arr))for(const r of arr){
-      if(!r||typeof r.t!=="string"||!Array.isArray(r.b)||r.b.length!==4||r.r==="v")continue;
-      const [l,t,rr,bt]=r.b.map(Number);if(![l,t,rr,bt].every(Number.isFinite))continue;
-      const ang=r.r===90||r.r==="90"?90:(r.r===-90||r.r==="-90"?-90:0);
-      const tx={text:r.t.trim(),x0:x+Math.min(l,rr)/s,y0:y+Math.min(t,bt)/s,x1:x+Math.max(l,rr)/s,y1:y+Math.max(t,bt)/s,ang,conf:80,src:"Claude",on:true};
-      if(!tx.text)continue;
-      const sn=snapToInk(tx,boxes,grid,cell);if(sn)found.push(sn);}
-    done++;prog(`Claude が読み取り中… ${done}/${uniq.length} 枚`);
+      if(!r||typeof r.t!=="string"||!r.t.trim())continue;const k=Math.round(Number(r.n))-1;if(!(k>=0&&k<sh.items.length))continue;
+      const L=lines[sh.items[k]],flip=Number(r.f)===180;
+      const ang=L.vert?(flip?-90:90):0;
+      found.push({text:r.t.trim(),x0:L.x0,y0:L.y0,x1:L.x1,y1:L.y1,ang,conf:80,src:"Claude",on:true});}
+    done++;prog(`Claude が読み取り中… ${done}/${sheets.length} 枚`);
   };
-  prog(`Claude が読み取り中… 0/${uniq.length} 枚（許可を求められたら「許可」を押してください）`);
+  prog(`Claude が読み取り中… 0/${sheets.length} 枚（許可を求められたら「許可」を押してください）`);
   // 同時に2枚ずつ送る
-  let qi=0;const workers=[0,1].map(async()=>{while(qi<uniq.length&&!ocrAbort.signal.aborted){const t=uniq[qi++];await one(t);}});
+  let qi=0;const workers=[0,1].map(async()=>{while(qi<sheets.length&&!ocrAbort.signal.aborted){const s=sheets[qi++];await one(s);}});
   await Promise.all(workers);
-  return dedupe(found);
+  return dedupe(found.filter(t=>/[\p{L}\p{N}]/u.test(t.text)));
 }
 
 /* ---- ブラウザ内OCR（Tesseract） ---- */
@@ -3457,7 +3421,7 @@ self.onmessage=async e=>{const m=e.data;try{
   if(m.type==="init"){M=await TesseractCore();M.FS.writeFile("jpn.traineddata",m.data);api=new M.TessBaseAPI();
     if(api.Init(null,"jpn"))throw new Error("init failed");api.SetVariable("tessedit_pageseg_mode","11");api.SetVariable("user_defined_dpi","200");
     self.postMessage({type:"ready"});}
-  else if(m.type==="ocr"){M.FS.writeFile("/input",m.png);api.SetImageFile();self.postMessage({type:"result",id:m.id,tsv:api.GetTSVText(0)});}
+  else if(m.type==="ocr"){M.FS.writeFile("/input",m.png);api.SetVariable("tessedit_pageseg_mode",String(m.psm||11));api.SetVariable("tessedit_char_whitelist",m.wl||"");api.SetImageFile();self.postMessage({type:"result",id:m.id,tsv:api.GetTSVText(0)});}
 }catch(err){self.postMessage({type:"error",id:m.id,message:String(err&&err.message||err)});}};`;
     try{tessWorker=new Worker(URL.createObjectURL(new Blob([workerSrc],{type:"text/javascript"})));}
     catch(e){ng(new Error("この画面ではブラウザ内OCRを動かせません。保存したHTMLで開いて使ってください。"));return;}
@@ -3470,61 +3434,168 @@ self.onmessage=async e=>{const m=e.data;try{
   tessReady.catch(()=>{tessReady=null;if(tessWorker){tessWorker.terminate();tessWorker=null;}});
   return tessReady;
 }
-function tessRun(png){
+function tessRun(png,psm,wl){
   return new Promise((ok,ng)=>{const id=++tessSeq;
     const h=e=>{if(e.data.id!==id)return;tessWorker.removeEventListener("message",h);e.data.type==="result"?ok(e.data.tsv):ng(new Error(e.data.message));};
-    tessWorker.addEventListener("message",h);tessWorker.postMessage({type:"ocr",id,png},[png.buffer]);});
+    tessWorker.addEventListener("message",h);tessWorker.postMessage({type:"ocr",id,png,psm,wl},[png.buffer]);});
 }
-// TSV（単語ごと）を行にまとめる
-function tsvLines(tsv){
-  const lines=new Map();
-  for(const row of tsv.split("\n")){const c=row.split("\t");if(c[0]!=="5"||!c[11]||!c[11].trim())continue;
-    const k=c.slice(1,5).join("-");let l=lines.get(k);if(!l)lines.set(k,l=[]);l.push({x:+c[6],y:+c[7],w:+c[8],h:+c[9],conf:+c[10],t:c[11]});}
-  const out=[];
-  for(const ws of lines.values()){ws.sort((a,b)=>a.x-b.x);
-    const text=ws.map(w=>w.t).join("").replace(/\s+/g,"");if(!text)continue;
-    const conf=ws.reduce((s,w)=>s+w.conf,0)/ws.length;
-    out.push({text,conf,x0:Math.min(...ws.map(w=>w.x)),y0:Math.min(...ws.map(w=>w.y)),x1:Math.max(...ws.map(w=>w.x+w.w)),y1:Math.max(...ws.map(w=>w.y+w.h))});}
-  return out;
+/* ---- 文字の行を見つける（ブラウザ内OCR用） ----
+   1) 変換結果の長い線・大きな円を画像から消して、線に触れていた文字を切り離す
+   2) 文字ぐらいの大きさのかたまりを、横書きの行・縦向きの行にまとめる
+   戻り値: {lines:[{x0,y0,x1,y1,vert,m:[かたまり番号]}], runs}（runs は行の画像を作るのに使う） */
+function eraseLongItems(a,PW,items,dpi){
+  const Lmin=dpi*0.35,rMin=dpi*0.1;
+  const stamp=(x,y,hw)=>{const X0=Math.max(0,Math.floor(x-hw)),X1=Math.ceil(x+hw),Y0=Math.max(0,Math.floor(y-hw)),Y1=Math.ceil(y+hw);
+    for(let yy=Y0;yy<=Y1;yy++){const o=(yy+1)*PW+1;if(o>=a.length)break;for(let xx=X0;xx<=X1&&xx<PW-2;xx++)a[o+xx]=0;}};
+  const seg=(x0,y0,x1,y1,hw)=>{const L=Math.hypot(x1-x0,y1-y0),n=Math.ceil(L/Math.max(1,hw*0.7));
+    for(let i=0;i<=n;i++){const t=i/n;stamp(x0+(x1-x0)*t,y0+(y1-y0)*t,hw);}};
+  for(const it of items){const hw=Math.max(1.5,(it.w||2)/2+1.5);
+    if(it.t==="p"){const q=it.q;
+      for(let i=0;i+3<q.length;i+=2)if(Math.hypot(q[i+2]-q[i],q[i+3]-q[i+1])>=Lmin||it.lt)seg(q[i],q[i+1],q[i+2],q[i+3],hw);}
+    else{const sw=it.t==="c"?2*Math.PI:it.sw,a0=it.t==="c"?0:it.a0;
+      if(it.t==="c"?it.r<rMin:(it.r<rMin*1.5||Math.abs(sw)*it.r<Lmin*1.5))continue; // 円は丸囲みの記号、円弧は大きなものだけ消す
+      const n=Math.ceil(Math.abs(sw)*it.r/Math.max(1,hw*0.7));
+      for(let i=0;i<=n;i++){const t=a0+sw*i/n;stamp(it.cx+it.r*Math.cos(t),it.cy+it.r*Math.sin(t),hw);}}}
+}
+function findTextLines(b,items,dpi){
+  const{PW,PH}=b,a=b.a.slice();
+  if(items)eraseLongItems(a,PW,items,dpi);
+  // 黒の連なり（行ごと）をつないで、かたまりにする
+  let R=0;for(let i=1;i<a.length;i++)if(a[i]&&!a[i-1])R++;
+  const rs=new Int32Array(R),re=new Int32Array(R),ry=new Int32Array(R),par=new Int32Array(R),rowStart=new Int32Array(PH+1);let k=0;
+  for(let y=0;y<PH;y++){rowStart[y]=k;const o=y*PW;
+    for(let x=0;x<PW;x++){if(a[o+x]){rs[k]=x;let e=x;while(e+1<PW&&a[o+e+1])e++;re[k]=e;ry[k]=y;par[k]=k;k++;x=e;}}}
+  rowStart[PH]=k;
+  const find=i=>{while(par[i]!==i){par[i]=par[par[i]];i=par[i];}return i;};
+  for(let y=1;y<PH;y++){let i=rowStart[y-1],j=rowStart[y];const iE=rowStart[y],jE=rowStart[y+1];
+    while(i<iE&&j<jE){if(rs[i]<=re[j]+1&&rs[j]<=re[i]+1){const p=find(i),q=find(j);if(p!==q)par[p]=q;}if(re[i]<re[j])i++;else j++;}}
+  const cid=new Int32Array(R).fill(-1),C=[];// C: [x0,y0,x1,y1,画素数]
+  const root=new Int32Array(R);
+  for(let i=0;i<R;i++){const r=find(i);root[i]=r;if(cid[r]<0){cid[r]=C.length;C.push([1e9,1e9,-1,-1,0]);}
+    const c=C[cid[r]],x0=rs[i]-1,x1=re[i]-1,y=ry[i]-1;if(x0<c[0])c[0]=x0;if(x1>c[2])c[2]=x1;if(y<c[1])c[1]=y;if(y>c[3])c[3]=y;c[4]+=x1-x0+1;}
+  const comp=new Int32Array(R);for(let i=0;i<R;i++)comp[i]=cid[root[i]];
+  // 文字ぐらいの大きさのものだけ残す
+  const maxSide=dpi*0.45,keep=new Uint8Array(C.length);
+  C.forEach((c,i)=>{const w=c[2]-c[0]+1,h=c[3]-c[1]+1;if(Math.max(w,h)<=maxSide&&c[4]>=3)keep[i]=1;});
+  // 粗い格子に描いて、横方向・縦方向に塗りつぶしてつなぐ（横書き用と縦向き用の2通り）
+  const cs=Math.max(1,Math.round(dpi/100)),GW=Math.ceil((PW-2)/cs)+1,GH=Math.ceil((PH-2)/cs)+1,ink=new Uint8Array(GW*GH);
+  for(let i=0;i<R;i++){if(!keep[comp[i]])continue;const y=Math.floor((ry[i]-1)/cs),o=y*GW;
+    for(let x=Math.floor((rs[i]-1)/cs),e=Math.floor((re[i]-1)/cs);x<=e;x++)ink[o+x]=1;}
+  const Tl=Math.round(dpi*0.10/cs),Ts=Math.max(1,Math.round(dpi*0.03/cs));
+  const smear=(g,horiz,T)=>{const n1=horiz?GH:GW,n2=horiz?GW:GH,idx=horiz?(i,j)=>i*GW+j:(i,j)=>j*GW+i;
+    for(let i=0;i<n1;i++){let last=-1;for(let j=0;j<n2;j++){if(g[idx(i,j)]){if(last>=0&&j-last-1<=T&&j-last>1)for(let t=last+1;t<j;t++)g[idx(i,t)]=1;last=j;}}}};
+  const label=g=>{const L=new Int32Array(GW*GH).fill(-1);let n=0;const st=[];
+    for(let s=0;s<g.length;s++){if(!g[s]||L[s]>=0)continue;L[s]=n;st.push(s);
+      while(st.length){const p=st.pop(),x=p%GW,y=(p-x)/GW;
+        for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const X=x+dx,Y=y+dy;if(X<0||Y<0||X>=GW||Y>=GH)continue;const q=Y*GW+X;if(g[q]&&L[q]<0){L[q]=n;st.push(q);}}}
+      n++;}
+    return{L,n};};
+  const gH=ink.slice();smear(gH,true,Tl);smear(gH,false,Ts);const LH=label(gH);
+  const gV=ink;smear(gV,false,Tl);smear(gV,true,Ts);const LV=label(gV);
+  // かたまりごとに、横書きの塊と縦向きの塊のどちらに属するか
+  const first=new Int32Array(C.length).fill(-1);for(let i=0;i<R;i++)if(first[comp[i]]<0)first[comp[i]]=i;
+  const cell=i=>{const r=first[i];return Math.floor((ry[r]-1)/cs)*GW+Math.floor((rs[r]-1)/cs);};
+  const box=n=>{const B=new Float64Array(n*4);for(let i=0;i<n;i++){B[i*4]=B[i*4+1]=1e9;B[i*4+2]=B[i*4+3]=-1;}return B;};
+  const BH=box(LH.n),BV=box(LV.n);
+  const grow=(B,l,c)=>{const o=l*4;if(c[0]<B[o])B[o]=c[0];if(c[1]<B[o+1])B[o+1]=c[1];if(c[2]>B[o+2])B[o+2]=c[2];if(c[3]>B[o+3])B[o+3]=c[3];};
+  const hb=new Int32Array(C.length).fill(-1),vb=new Int32Array(C.length).fill(-1);
+  for(let i=0;i<C.length;i++){if(!keep[i])continue;const s=cell(i);hb[i]=LH.L[s];vb[i]=LV.L[s];if(hb[i]>=0)grow(BH,hb[i],C[i]);if(vb[i]>=0)grow(BV,vb[i],C[i]);}
+  const groups=new Map();
+  for(let i=0;i<C.length;i++){if(hb[i]<0||vb[i]<0)continue;
+    const h=hb[i]*4,v=vb[i]*4,eH=(BH[h+2]-BH[h]+1)/(BH[h+3]-BH[h+1]+1),eV=(BV[v+3]-BV[v+1]+1)/(BV[v+2]-BV[v]+1);
+    const vert=eV>=1.5&&eV>eH,key=vert?"v"+vb[i]:"h"+hb[i];
+    let g=groups.get(key);if(!g)groups.set(key,g={vert,m:[]});g.m.push(i);}
+  const lines=[];
+  // 行の中の、線の切れ端（細長く、文字の高さより長いもの）を外す
+  const prune=g=>{if(g.m.length<2)return;const sz=g.m.map(i=>{const c=C[i];return g.vert?c[2]-c[0]+1:c[3]-c[1]+1;}).sort((p,q)=>p-q);
+    const th=sz[Math.floor(sz.length*0.75)];
+    g.m=g.m.filter(i=>{const c=C[i],w=c[2]-c[0]+1,h=c[3]-c[1]+1,L=Math.max(w,h),S=Math.min(w,h);return !(L>1.25*th&&L>4*S)&&L<=2.2*th;});};
+  for(const g of groups.values()){prune(g);if(!g.m.length)continue;let x0=1e9,y0=1e9,x1=-1,y1=-1,px=0;
+    for(const i of g.m){const c=C[i];x0=Math.min(x0,c[0]);y0=Math.min(y0,c[1]);x1=Math.max(x1,c[2]);y1=Math.max(y1,c[3]);px+=c[4];}
+    const w=x1-x0+1,h=y1-y0+1,th=g.vert?w:h,len=g.vert?h:w;
+    if(th<dpi*0.03||th>dpi*0.35||len>th*60)continue;
+    if(g.m.length===1&&len>th*3)continue;              // 1本だけの細長いもの（線の切れ端）
+    if(px<th*th*0.06)continue;                         // 中身が少なすぎる（点の並び）
+    if(px>0.45*w*h)continue;                           // ほとんど黒く塗られたもの（塗りつぶしや模様の一部）
+    lines.push({x0,y0,x1:x1+1,y1:y1+1,vert:g.vert,m:g.m});}
+  return{lines,runs:{rs,re,ry,comp,rowStart}};
+}
+// 行の画像（行に属するかたまりだけ）を、文字の高さ hpx になるよう拡大・縮小して描く。rot: 90=時計回り, -90=反時計回り
+function lineCanvas(L,runs,hpx,rot){
+  const pad=Math.max(2,Math.round((L.vert?L.x1-L.x0:L.y1-L.y0)*0.25));
+  const X0=L.x0-pad,Y0=L.y0-pad,w=L.x1-L.x0+2*pad,h=L.y1-L.y0+2*pad,mem=new Set(L.m),m=new Uint8Array(w*h);
+  const{rs,re,ry,comp,rowStart}=runs;
+  for(let y=L.y0;y<L.y1;y++){const r0=rowStart[y+1],r1=rowStart[y+2];
+    for(let r=r0;r<r1;r++){if(!mem.has(comp[r]))continue;const a=Math.max(rs[r]-1,X0),e=Math.min(re[r]-1,X0+w-1),o=(y-Y0)*w;for(let x=a;x<=e;x++)m[o+x-X0]=1;}}
+  const th=L.vert?L.x1-L.x0:L.y1-L.y0,s=Math.min(4,hpx/th),W=Math.max(1,Math.round(w*s)),H=Math.max(1,Math.round(h*s)),img=new ImageData(W,H),p=img.data;
+  for(let Y=0;Y<H;Y++){const sy0=Math.floor(Y/s),sy1=Math.max(sy0+1,Math.min(h,Math.floor((Y+1)/s)));
+    for(let X=0;X<W;X++){const sx0=Math.floor(X/s),sx1=Math.max(sx0+1,Math.min(w,Math.floor((X+1)/s)));
+      let sum=0,n=0;for(let yy=sy0;yy<sy1;yy++)for(let xx=sx0;xx<sx1;xx++){sum+=m[yy*w+xx];n++;}
+      const v=255-Math.round(255*Math.min(1,sum/n*1.4)),j=(Y*W+X)*4;p[j]=p[j+1]=p[j+2]=v;p[j+3]=255;}}
+  const t=document.createElement("canvas");t.width=W;t.height=H;t.getContext("2d").putImageData(img,0,0);
+  if(!rot)return t;
+  const c=document.createElement("canvas");c.width=H;c.height=W;const x=c.getContext("2d");
+  x.fillStyle="#fff";x.fillRect(0,0,H,W);
+  if(rot===90){x.translate(H,0);x.rotate(Math.PI/2);}else{x.translate(0,W);x.rotate(-Math.PI/2);}
+  x.drawImage(t,0,0);return c;
+}
+const NUMLIKE=/^[0-9０-９,.，．+\-－−±×xXφΦ\/]+$/;
+// 読み取り結果が文字として使えるか（線や模様の読み違いを落とす）
+const OCR_JUNK=/[ー一－―‐\-_|｜・.,，、。'"`~〜:;：；=＝!！?？()（）\[\]「」『』【】<>＜＞*＊#＃\\/^＾{}]/u;
+const OCR_BAD=/[$*＊^〆“”‘’《》【】#＃&＆~〜\\]/u;
+function acceptOCR(t,minConf){
+  t.text=t.text.replace(/^[@＠](?=[0-9])/,"φ").replace(/^[ー一－―‐−](?=[0-9])/,"-");     // φ は @ と、マイナスは長音と読み違えやすい
+  const ch=[...t.text];if(!ch.length||t.conf<minConf)return false;
+  if(OCR_BAD.test(t.text))return false;
+  const hira=ch.filter(c=>/\p{Script=Hiragana}/u.test(c)).length,lat=/[A-Za-z]/.test(t.text);
+  if(hira*2>=ch.length||(hira&&lat))return false;     // ひらがなばかり・英字とひらがなの混在は、線の読み違いが多い
+  if(/^[ァィゥェォャュョッヵヶンーぁぃぅぇぉゃゅょっん]/u.test(t.text))return false; // 日本語の言葉はこれらの字で始まらない
+  if(lat&&/\p{Script=Katakana}/u.test(t.text))return false;                         // 英字とカタカナの混在
+  if(ch.length<=3&&!/[0-9０-９\p{Script=Han}]/u.test(t.text)&&t.conf<80)return false;   // 数字も漢字もない短いもの
+  if(!/[\p{L}\p{N}]/u.test(t.text))return false;
+  const junk=ch.filter(c=>OCR_JUNK.test(c)).length;if(junk>0.4*ch.length)return false;
+  if(ch.length===1&&!(t.conf>=85&&/[0-9A-Za-zＡ-Ｚ０-９]/.test(ch[0])))return false; // 1文字だけは、自信の高い英数字に限る
+  return plausible(t);
 }
 async function ocrTess(prog){
   prog("ブラウザ内OCRを準備中…（初回は数十秒かかります）");
   await tessInit();
   const P=params();let b=buildBinary(P);removeSpecks(b,P.speck);
-  const dpi=(+$("dpi").value||300)*src.shrink,maxChar=Math.max(12,dpi*0.5);
-  const {boxes,clean}=textComponents(b,maxChar,true),cell=Math.max(32,maxChar),grid=makeGrid(boxes,cell);
-  b=null;
-  const s=Math.min(1,200/dpi),T=Math.round(1800/s),ov=Math.round(dpi*0.4),W=src.w,H=src.h;
-  const tiles=tileGrid(W,H,T,ov);
-  const found=[];let n=0;const total=tiles.length*2;
-  for(const [x,y,w,h] of tiles){
-    for(const rot of [0,90]){
-      if(ocrAbort.signal.aborted)return dedupe(found);
-      const c=tileCanvas(clean,src.w+2,x,y,w,h,s,rot);
-      const png=new Uint8Array(await (await canvasBlob(c)).arrayBuffer());
-      const lines=tsvLines(await tessRun(png));
-      for(const L of lines){
-        if(L.conf<P.ocrConf)continue;
-        if(!/[\p{L}\p{N}]/u.test(L.text))continue; // 記号だけのものは外す
-        let r;
-        if(!rot)r={x0:x+L.x0/s,y0:y+L.y0/s,x1:x+L.x1/s,y1:y+L.y1/s,ang:0};
-        else{ // 時計回りに回した画像の座標を元に戻す（文字は下から上に読む向き）
-          const ch=c.width; // 回した後の幅 = 元の高さ
-          r={x0:x+L.y0/s,x1:x+L.y1/s,y0:y+(ch-L.x1)/s,y1:y+(ch-L.x0)/s,ang:90};}
-        const sn=snapToInk({text:L.text,...r,conf:Math.round(L.conf),src:"OCR",on:true},boxes,grid,cell);
-        if(sn)found.push(sn);}
-      n++;prog(`ブラウザ内OCRで読み取り中… ${n}/${total}`);
-      await new Promise(r=>setTimeout(r,0));
-    }
+  const dpi=(+$("dpi").value||300)*src.shrink;
+  prog("文字の行を探しています…");await new Promise(r=>setTimeout(r,0));
+  const {lines,runs}=findTextLines(b,result&&result.items,dpi);b=null;
+  const raw=[];let n=0;
+  const read=async(L,rot,wl)=>{const c=lineCanvas(L,runs,60,rot);
+    const png=new Uint8Array(await (await canvasBlob(c)).arrayBuffer());
+    const ws=tsvWords(await tessRun(png,7,wl||""));if(!ws.length)return{text:"",conf:0};
+    const text=ws.map(w=>w.t).join("").replace(/\s+/g,"");let sw=0,sc=0;for(const w of ws){const l=[...w.t].length;sw+=l;sc+=w.conf*l;}
+    return{text,conf:sw?sc/sw:0};};
+  for(const L of lines){
+    if(ocrAbort.signal.aborted)break;
+    let best;
+    if(!L.vert)best={...await read(L,0),ang:0};
+    else{best={...await read(L,90),ang:90};
+      if(best.conf<75){const o={...await read(L,-90),ang:-90};if(o.conf>best.conf)best=o;}}
+    // 寸法などの数字だけの行は、数字に絞ってもう一度読む
+    const t0=[...best.text.normalize("NFKC")];
+    if(t0.length&&t0.filter(ch=>NUMLIKE.test(ch)).length>=0.6*t0.length){
+      const o=await read(L,best.ang,"0123456789,.+-×φ/");if(o.text&&o.conf>=best.conf-3)best={...o,ang:best.ang};}
+    n++;if(n%20===0){prog(`ブラウザ内OCRで読み取り中… ${n}/${lines.length} 行`);await new Promise(r=>setTimeout(r,0));}
+    if(best.text)raw.push({text:best.text,x0:L.x0,y0:L.y0,x1:L.x1,y1:L.y1,ang:best.ang,conf:Math.round(best.conf),src:"OCR",on:true});
   }
-  return dedupe(found);
+  window.__ocrRaw=raw;
+  return dedupe(raw.filter(t=>acceptOCR(t,P.ocrConf)));
 }
+// TSV の単語を、読む順に並べて返す
+function tsvWords(tsv){const out=[];
+  for(const row of tsv.split("\n")){const c=row.split("\t");if(c[0]!=="5"||!c[11]||!c[11].trim())continue;out.push({x:+c[6],conf:+c[10],t:c[11]});}
+  return out;}
 
 /* ---- 読み取りの実行と一覧 ---- */
 function updateEngineNote(){
   const e=$("ocrEngine")?.value,note=$("ocrNote");if(!note)return;
-  if(e==="claude")note.textContent=sampleFn?"文字の読み取り精度が高い方法です。図面1枚で十数〜数十回 Claude に問い合わせ、あなたの利用枠を使います。":"Claude での読み取りは claude.ai 上で開いたときだけ使えます。保存したHTMLではブラウザ内OCRを選んでください。";
-  else note.textContent="インターネットなしでも使えます。古いスキャンや小さな文字は誤読が多めです。自信の低いものは線のまま残します。";
+  if(e==="claude")note.textContent=sampleFn?"文字の読み取り精度が高い方法です。見つけた文字の行を並べて送るので、図面1枚で数回〜十数回 Claude に問い合わせ、あなたの利用枠を使います。":"Claude での読み取りは claude.ai 上で開いたときだけ使えます。保存したHTMLではブラウザ内OCRを選んでください。";
+  else note.textContent="インターネットなしでも使えます。寸法などの数字は比較的よく読めますが、手書き風の漢字は誤読が多めです。自信の低いものは線のまま残します。";
 }
 async function runOCR(){
   if(!src||!result)return;
