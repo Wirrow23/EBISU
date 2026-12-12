@@ -1,5 +1,7 @@
 # エビス（画像をCADデータに変換するソフト）
 
+> **2026-12-12 移転のお知らせ**：エビスは [Wirrow23/plant-denki-tools](https://github.com/Wirrow23/plant-denki-tools) に移りました（版1.1〜）。変換部と書き出し（JWW・DXF・SXF）はツール群の共通部品（`src/common/ebisu.js`・`cadout.js`）になり、本体は `dist/EBISU_画像CAD変換.html` です。このリポジトリの `index.html` は版1.0 のまま残していて、今後は直しません。
+
 **EBISU** = **E**lectrical **B**lueprint **I**mage **S**can-to-vector **U**tility
 
 スキャンした図面（JPEG・TIFF・PNG・BMP）を線・円・文字のデータに変換し、Jw_cad の **JWW**、**DXF**、**SVG** に書き出すブラウザ用ツールです。HTML 1枚で動き、インストールは不要です。画像は外部に送られません（文字読み取りで「Claude」を選んだ場合を除く）。
